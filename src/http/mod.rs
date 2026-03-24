@@ -63,6 +63,87 @@ fn nip11_response(config: &Config) -> serde_json::Value {
     doc
 }
 
+/// Build the HTML landing page
+fn landing_page_html(config: &Config) -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{name}</title>
+  <style>
+    *, *::before, *::after {{ box-sizing: border-box; }}
+    body {{
+      font-family: system-ui, sans-serif;
+      background: #0d1117;
+      color: #e6edf3;
+      margin: 0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      padding: 2rem;
+    }}
+    main {{
+      max-width: 640px;
+      width: 100%;
+    }}
+    h1 {{ font-size: 1.75rem; margin: 0 0 0.5rem; }}
+    p  {{ color: #8b949e; margin: 0 0 1.5rem; line-height: 1.6; }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+      margin-bottom: 1.5rem;
+    }}
+    th, td {{
+      text-align: left;
+      padding: 0.5rem 0.75rem;
+      border-bottom: 1px solid #21262d;
+    }}
+    th {{ color: #8b949e; font-weight: 500; }}
+    code {{
+      background: #161b22;
+      border: 1px solid #21262d;
+      border-radius: 4px;
+      padding: 0.15rem 0.4rem;
+      font-size: 0.85rem;
+    }}
+    .hint {{ font-size: 0.8rem; color: #6e7681; }}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{name}</h1>
+    <p>
+      A Nostr relay that indexes Git repository announcements and User GRASP Lists
+      from across the Nostr network — a discovery layer for Nostr-native Git,
+      similar to how <a href="https://purplepag.es" style="color:#58a6ff">purplepag.es</a>
+      indexes user profiles.
+    </p>
+
+    <table>
+      <tr><th>Connect</th><td><code>wss://&lt;this-host&gt;</code></td></tr>
+      <tr><th>Indexed kinds</th><td>
+        <code>30617</code> repository announcements &amp;
+        <code>10317</code> user GRASP lists
+      </td></tr>
+    </table>
+
+    <p class="hint">
+      <a href="https://gitworkshop.dev/danconwaydev.com/ngit-index" style="color:#58a6ff">ngit-index</a>
+      v{version}
+    </p>
+  </main>
+</body>
+</html>
+"#,
+        name = config.relay_name,
+        version = env!("CARGO_PKG_VERSION"),
+    )
+}
+
 /// HTTP service that handles both WebSocket upgrades and plain HTTP
 struct HttpService {
     relay: LocalRelay,
@@ -122,17 +203,12 @@ impl Service<Request<Incoming>> for HttpService {
                 return Ok(resp);
             }
 
-            // Default landing page
-            let body = format!(
-                "{} — a Nostr relay indexing Git repository announcements.\n\
-                Connect via WebSocket to query kinds 30617 and 10317.\n\
-                Send a request with Accept: application/nostr+json for relay info.\n",
-                config.relay_name
-            );
+            // Default landing page (HTML)
+            let body = landing_page_html(&config);
             let resp = add_cors_headers(
                 Response::builder()
                     .status(200)
-                    .header("Content-Type", "text/plain"),
+                    .header("Content-Type", "text/html; charset=utf-8"),
             )
             .body(Full::new(Bytes::from(body)))
             .unwrap();
