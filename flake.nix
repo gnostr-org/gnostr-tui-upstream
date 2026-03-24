@@ -9,7 +9,7 @@
   };
 
   outputs = { self, nixpkgs, rust-overlay, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
+    (flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ (import rust-overlay) ];
         pkgs = import nixpkgs { inherit system overlays; };
@@ -34,5 +34,21 @@
             echo ""
           '';
         };
-      });
+
+        packages.default = pkgs.rustPlatform.buildRustPackage {
+          pname = "ngit-indexer";
+          version = "0.1.0";
+          src = ./.;
+          cargoLock = { lockFile = ./Cargo.lock; };
+
+          nativeBuildInputs = with pkgs; [ pkg-config ];
+          buildInputs = with pkgs; [ openssl ];
+
+          doCheck = false;
+        };
+      })) // {
+        # NixOS module for deployment
+        nixosModules.default = import ./nix/module.nix;
+        nixosModules.ngit-indexer = self.nixosModules.default;
+      };
 }
