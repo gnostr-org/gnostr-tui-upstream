@@ -27,6 +27,48 @@ pub type SharedDatabase = Arc<dyn NostrDatabase>;
 #[derive(Clone, Debug)]
 pub struct IndexWritePolicy;
 
+/// Validate the format of a kind 30617 repository announcement per NIP-34.
+///
+/// Returns `Ok(())` if the event is well-formed, or `Err(reason)` describing
+/// the first formatting violation found.
+fn validate_announcement_format(event: &Event) -> Result<(), String> {
+    // Must have a 'd' tag (identifier)
+    let has_identifier = event.tags.iter().any(|t| t.kind() == TagKind::d());
+    if !has_identifier {
+        return Err("missing required 'd' tag (identifier)".to_string());
+    }
+
+    // NIP-34: clone URLs belong in a single 'clone' tag with multiple values,
+    // not spread across multiple 'clone' tags.
+    let clone_tag_count = event
+        .tags
+        .iter()
+        .filter(|t| matches!(t.kind(), TagKind::Clone))
+        .count();
+    if clone_tag_count > 1 {
+        return Err(format!(
+            "multiple 'clone' tags found ({}); correct format is a single 'clone' tag with multiple values",
+            clone_tag_count
+        ));
+    }
+
+    // NIP-34: relay URLs belong in a single 'relays' tag with multiple values,
+    // not spread across multiple 'relays' tags.
+    let relays_tag_count = event
+        .tags
+        .iter()
+        .filter(|t| matches!(t.kind(), TagKind::Relays))
+        .count();
+    if relays_tag_count > 1 {
+        return Err(format!(
+            "multiple 'relays' tags found ({}); correct format is a single 'relays' tag with multiple values",
+            relays_tag_count
+        ));
+    }
+
+    Ok(())
+}
+
 impl WritePolicy for IndexWritePolicy {
     fn admit_event<'a>(
         &'a self,
@@ -36,12 +78,28 @@ impl WritePolicy for IndexWritePolicy {
         Box::pin(async move {
             match event.kind {
                 Kind::GitRepoAnnouncement => {
-                    tracing::debug!(
-                        event_id = %event.id.to_hex(),
-                        author = %event.pubkey.to_hex(),
-                        "Accepted kind 30617 repository announcement"
-                    );
-                    PolicyResult::Accept
+                    match validate_announcement_format(event) {
+                        Ok(()) => {
+                            tracing::debug!(
+                                event_id = %event.id.to_hex(),
+                                author = %event.pubkey.to_hex(),
+                                "Accepted kind 30617 repository announcement"
+                            );
+                            PolicyResult::Accept
+                        }
+                        Err(reason) => {
+                            tracing::debug!(
+                                event_id = %event.id.to_hex(),
+                                author = %event.pubkey.to_hex(),
+                                reason = %reason,
+                                "Rejected kind 30617 announcement: format validation failed"
+                            );
+                            PolicyResult::Reject(format!(
+                                "invalid repository announcement: {}",
+                                reason
+                            ))
+                        }
+                    }
                 }
                 k if k == Kind::from(10317u16) => {
                     tracing::debug!(
@@ -119,4 +177,106 @@ pub async fn create_relay(config: &Config) -> Result<RelayWithDatabase> {
     tracing::info!("Relay configured: accepting kinds 30617 and 10317 only");
 
     Ok(RelayWithDatabase { relay, database })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_relay_builder::prelude::{EventBuilder, Keys, Tag};
+
+    fn make_keys() -> Keys {
+        Keys::generate()
+    }
+
+    fn announcement_event(keys: &Keys, tags: Vec<Tag>) -> Event {
+        EventBuilder::new(Kind::GitRepoAnnouncement, "test repo")
+            .tags(tags)
+            .sign_with_keys(keys)
+            .unwrap()
+    }
+
+    fn d_tag(id: &str) -> Tag {
+        Tag::custom(TagKind::d(), vec![id.to_string()])
+    }
+
+    fn clone_tag(urls: Vec<&str>) -> Tag {
+        Tag::custom(TagKind::Clone, urls.iter().map(|s| s.to_string()))
+    }
+
+    fn relays_tag(urls: Vec<&str>) -> Tag {
+        Tag::custom(TagKind::Relays, urls.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn valid_announcement_accepted() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec!["https://example.com/user/my-repo.git"]),
+                relays_tag(vec!["wss://example.com"]),
+            ],
+        );
+        assert!(validate_announcement_format(&event).is_ok());
+    }
+
+    #[test]
+    fn missing_d_tag_rejected() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![clone_tag(vec!["https://example.com/user/my-repo.git"])],
+        );
+        let err = validate_announcement_format(&event).unwrap_err();
+        assert!(err.contains("'d' tag"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn multiple_clone_tags_rejected() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec!["https://example.com/user/my-repo.git"]),
+                clone_tag(vec!["https://mirror.example.com/user/my-repo.git"]),
+            ],
+        );
+        let err = validate_announcement_format(&event).unwrap_err();
+        assert!(err.contains("'clone' tag"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn multiple_relays_tags_rejected() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec!["https://example.com/user/my-repo.git"]),
+                relays_tag(vec!["wss://relay1.example.com"]),
+                relays_tag(vec!["wss://relay2.example.com"]),
+            ],
+        );
+        let err = validate_announcement_format(&event).unwrap_err();
+        assert!(err.contains("'relays' tag"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn multiple_clone_urls_in_single_tag_accepted() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec![
+                    "https://example.com/user/my-repo.git",
+                    "https://mirror.example.com/user/my-repo.git",
+                ]),
+                relays_tag(vec!["wss://relay1.example.com", "wss://relay2.example.com"]),
+            ],
+        );
+        assert!(validate_announcement_format(&event).is_ok());
+    }
 }
