@@ -40,7 +40,7 @@ fn add_cors_headers(builder: hyper::http::response::Builder) -> hyper::http::res
 /// Build a NIP-11 relay information document
 fn nip11_response(config: &Config) -> serde_json::Value {
     let mut doc = serde_json::json!({
-        "name": config.relay_name,
+        "name": config.effective_relay_name(),
         "description": config.relay_description,
         "supported_nips": [1, 11, 77],
         "software": "https://gitworkshop.dev/danconwaydev.com/ngit-indexer",
@@ -139,7 +139,7 @@ fn landing_page_html(config: &Config) -> String {
 </body>
 </html>
 "#,
-        name = config.relay_name,
+        name = config.effective_relay_name(),
         version = env!("CARGO_PKG_VERSION"),
     )
 }

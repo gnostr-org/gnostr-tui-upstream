@@ -71,17 +71,18 @@ This mirrors the approach used in [ngit-grasp](https://gitworkshop.dev/danconway
 
 Configuration is via environment variables or CLI flags (CLI takes precedence):
 
-| Variable              | Flag                    | Default           | Description                          |
-|-----------------------|-------------------------|-------------------|--------------------------------------|
-| `BIND_ADDRESS`        | `--bind-address`        | `0.0.0.0:3000`    | Address to listen on                 |
-| `RELAY_DATA_PATH`     | `--relay-data-path`     | `./data/relay`    | LMDB database directory              |
-| `DATABASE_BACKEND`    | `--database-backend`    | `lmdb`            | `lmdb` or `memory`                   |
-| `RELAY_NAME`          | `--relay-name`          | `ngit-indexer`    | NIP-11 relay name                    |
-| `RELAY_DESCRIPTION`   | `--relay-description`   | (see below)       | NIP-11 relay description             |
-| `RELAY_PUBKEY`        | `--relay-pubkey`        | (empty)           | NIP-11 operator pubkey (hex or npub) |
-| `RELAY_CONTACT`       | `--relay-contact`       | (empty)           | NIP-11 operator contact              |
-| `MAX_CONNECTIONS`     | `--max-connections`     | `1000`            | Max concurrent WebSocket connections |
-| `LOG_LEVEL`           | `--log-level`           | `info`            | Tracing log level                    |
+| Variable              | Flag                    | Default                              | Description                          |
+|-----------------------|-------------------------|--------------------------------------|--------------------------------------|
+| `BIND_ADDRESS`        | `--bind-address`        | `0.0.0.0:3000`                       | Address to listen on                 |
+| `RELAY_DATA_PATH`     | `--relay-data-path`     | `./data/relay`                       | LMDB database directory              |
+| `DATABASE_BACKEND`    | `--database-backend`    | `lmdb`                               | `lmdb` or `memory`                   |
+| `RELAY_DOMAIN`        | `--relay-domain`        | (empty)                              | Hosting domain; used to build the default NIP-11 name (`<domain> git nostr indexer`) |
+| `RELAY_NAME`          | `--relay-name`          | `<domain> git nostr indexer` or `git nostr indexer` | NIP-11 relay name (overrides domain-derived default) |
+| `RELAY_DESCRIPTION`   | `--relay-description`   | (see below)                          | NIP-11 relay description             |
+| `RELAY_PUBKEY`        | `--relay-pubkey`        | (empty)                              | NIP-11 operator pubkey (hex or npub) |
+| `RELAY_CONTACT`       | `--relay-contact`       | (empty)                              | NIP-11 operator contact              |
+| `MAX_CONNECTIONS`     | `--max-connections`     | `1000`                               | Max concurrent WebSocket connections |
+| `LOG_LEVEL`           | `--log-level`           | `info`                               | Tracing log level                    |
 
 ## Running
 

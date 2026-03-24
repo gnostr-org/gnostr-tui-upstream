@@ -37,9 +37,14 @@ pub struct Config {
     #[arg(long, env = "DATABASE_BACKEND", default_value = "lmdb")]
     pub database_backend: DatabaseBackend,
 
-    /// NIP-11 relay name
-    #[arg(long, env = "RELAY_NAME", default_value = "ngit-indexer")]
-    pub relay_name: String,
+    /// Domain this relay is hosted on (used to build the default NIP-11 relay name,
+    /// e.g. "example.com" → "example.com git nostr indexer")
+    #[arg(long, env = "RELAY_DOMAIN")]
+    pub relay_domain: Option<String>,
+
+    /// NIP-11 relay name (overrides the domain-derived default)
+    #[arg(long, env = "RELAY_NAME")]
+    pub relay_name: Option<String>,
 
     /// NIP-11 relay description
     #[arg(
@@ -84,6 +89,19 @@ impl Config {
         // Load .env file if present (ignore errors — file may not exist)
         let _ = dotenvy::dotenv();
         Ok(Self::parse())
+    }
+
+    /// Returns the effective NIP-11 relay name.
+    ///
+    /// Priority: explicit `--relay-name` / `RELAY_NAME` > domain-derived name > bare fallback.
+    pub fn effective_relay_name(&self) -> String {
+        if let Some(name) = &self.relay_name {
+            return name.clone();
+        }
+        match &self.relay_domain {
+            Some(domain) => format!("{} git nostr indexer", domain),
+            None => "git nostr indexer".to_string(),
+        }
     }
 
     /// Parse the relay blacklist into a set of normalised URLs.
