@@ -62,9 +62,9 @@ pub struct Config {
     #[arg(long, env = "RELAY_CONTACT", default_value = "")]
     pub relay_contact: String,
 
-    /// Maximum concurrent WebSocket connections
-    #[arg(long, env = "MAX_CONNECTIONS", default_value = "1000")]
-    pub max_connections: u32,
+    /// Maximum concurrent WebSocket connections (default: unlimited, defers to OS/infrastructure limits)
+    #[arg(long, env = "MAX_CONNECTIONS")]
+    pub max_connections: Option<u32>,
 
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, env = "LOG_LEVEL", default_value = "info")]

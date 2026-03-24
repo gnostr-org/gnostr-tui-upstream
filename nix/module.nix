@@ -89,9 +89,10 @@ let
       };
 
       maxConnections = mkOption {
-        type = types.int;
-        default = 1000;
-        description = "Maximum concurrent WebSocket connections";
+        type = types.nullOr types.int;
+        default = null;
+        description =
+          "Maximum concurrent WebSocket connections (default: unlimited, defers to OS/infrastructure limits)";
       };
 
       logLevel = mkOption {
@@ -169,7 +170,6 @@ let
       RELAY_DESCRIPTION = cfg.relayDescription;
       RELAY_PUBKEY = cfg.relayPubkey;
       RELAY_CONTACT = cfg.relayContact;
-      MAX_CONNECTIONS = toString cfg.maxConnections;
       LOG_LEVEL = cfg.logLevel;
       RELAY_BLACKLIST = concatStringsSep "," cfg.relayBlacklist;
       SYNC_DISABLED = if cfg.syncDisabled then "true" else "false";
@@ -178,6 +178,8 @@ let
     } // optionalAttrs (cfg.relayName != null) { RELAY_NAME = cfg.relayName; }
       // optionalAttrs (cfg.bootstrapRelay != null) {
         BOOTSTRAP_RELAY = cfg.bootstrapRelay;
+      } // optionalAttrs (cfg.maxConnections != null) {
+        MAX_CONNECTIONS = toString cfg.maxConnections;
       };
 
     serviceConfig = {

@@ -216,7 +216,7 @@ pub async fn create_relay(config: &Config) -> Result<RelayWithDatabase> {
         }
     };
 
-    let builder = RelayBuilder::default()
+    let mut builder = RelayBuilder::default()
         .database(database.clone())
         .write_policy(IndexWritePolicy {
             domain: config.relay_domain.clone(),
@@ -224,8 +224,11 @@ pub async fn create_relay(config: &Config) -> Result<RelayWithDatabase> {
         .rate_limit(RateLimit {
             max_reqs: 500,
             notes_per_minute: 60,
-        })
-        .max_connections(config.max_connections as usize);
+        });
+
+    if let Some(max) = config.max_connections {
+        builder = builder.max_connections(max as usize);
+    }
 
     let relay = LocalRelay::new(builder);
 

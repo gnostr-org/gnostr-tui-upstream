@@ -81,7 +81,7 @@ Configuration is via environment variables or CLI flags (CLI takes precedence):
 | `RELAY_DESCRIPTION`   | `--relay-description`   | (see below)                          | NIP-11 relay description             |
 | `RELAY_PUBKEY`        | `--relay-pubkey`        | (empty)                              | NIP-11 operator pubkey (hex or npub) |
 | `RELAY_CONTACT`       | `--relay-contact`       | (empty)                              | NIP-11 operator contact              |
-| `MAX_CONNECTIONS`     | `--max-connections`     | `1000`                               | Max concurrent WebSocket connections |
+| `MAX_CONNECTIONS`     | `--max-connections`     | unlimited                            | Max concurrent WebSocket connections (defers to OS/infrastructure limits when unset) |
 | `LOG_LEVEL`           | `--log-level`           | `info`                               | Tracing log level                    |
 
 ## Running
