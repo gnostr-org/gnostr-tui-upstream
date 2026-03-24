@@ -1,9 +1,17 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use tokio::signal;
+use tokio::sync::{broadcast, Mutex};
 use tracing::info;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
-use ngit_index::{config::Config, http, nostr};
+use ngit_index::{
+    config::Config,
+    http,
+    nostr,
+    sync::{SyncManager, run_reconnect_timer},
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -27,6 +35,38 @@ async fn main() -> Result<()> {
     // Create the relay (write policy: kinds 30617 and 10317 only)
     let relay_with_db = nostr::builder::create_relay(&config).await?;
     info!("Relay created — accepting kinds 30617 (repository announcements) and 10317 (user GRASP lists)");
+
+    // Shutdown broadcast channel shared by all background tasks
+    let (shutdown_tx, _) = broadcast::channel::<()>(1);
+
+    // Spawn sync agent unless disabled
+    if !config.sync_disabled {
+        let manager = Arc::new(Mutex::new(SyncManager::new(
+            relay_with_db.database.clone(),
+            relay_with_db.relay.clone(),
+            &config,
+        )));
+
+        let bootstrap = config.bootstrap_relay.clone();
+        let bind_addr = config.bind_address.clone();
+
+        // Main sync loop
+        let manager_clone = manager.clone();
+        let shutdown_rx1 = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            SyncManager::run(manager_clone, bind_addr, bootstrap, shutdown_rx1).await;
+        });
+
+        // Reconnect timer
+        let shutdown_rx2 = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            run_reconnect_timer(manager, shutdown_rx2).await;
+        });
+
+        info!("Sync agent started");
+    } else {
+        info!("Sync agent disabled (SYNC_DISABLED=true)");
+    }
 
     // Run HTTP/WebSocket server until shutdown
     #[cfg(unix)]
@@ -58,6 +98,9 @@ async fn main() -> Result<()> {
             }
         }
     }
+
+    // Signal background tasks to stop
+    let _ = shutdown_tx.send(());
 
     info!("ngit-index stopped");
     Ok(())

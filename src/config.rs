@@ -64,6 +64,19 @@ pub struct Config {
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, env = "LOG_LEVEL", default_value = "info")]
     pub log_level: String,
+
+    /// Bootstrap relay URL for initial historical sync (e.g. wss://relay.damus.io)
+    #[arg(long, env = "BOOTSTRAP_RELAY")]
+    pub bootstrap_relay: Option<String>,
+
+    /// Comma-separated list of relay URLs to never sync from
+    /// (e.g. "wss://spam.example.com,wss://bad.relay.net")
+    #[arg(long, env = "RELAY_BLACKLIST", default_value = "")]
+    pub relay_blacklist: String,
+
+    /// Disable the background sync agent (relay still accepts events normally)
+    #[arg(long, env = "SYNC_DISABLED", default_value = "false")]
+    pub sync_disabled: bool,
 }
 
 impl Config {
@@ -71,5 +84,15 @@ impl Config {
         // Load .env file if present (ignore errors — file may not exist)
         let _ = dotenvy::dotenv();
         Ok(Self::parse())
+    }
+
+    /// Parse the relay blacklist into a set of normalised URLs.
+    pub fn blacklisted_relays(&self) -> std::collections::HashSet<String> {
+        self.relay_blacklist
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect()
     }
 }
