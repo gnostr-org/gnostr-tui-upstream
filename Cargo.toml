@@ -1,0 +1,53 @@
+[package]
+name = "ngit-index"
+version = "0.1.0"
+edition = "2021"
+authors = ["ngit-index contributors"]
+license = "MIT"
+description = "A Nostr relay that indexes Git repositories from across the Nostr network"
+repository = "https://gitworkshop.dev/danconwaydev.com/ngit-index"
+
+[dependencies]
+# Async runtime
+tokio = { version = "1.35", features = ["full"] }
+
+# HTTP server (hyper for relay integration)
+hyper = { version = "1.4", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "http2"] }
+http-body-util = "0.1"
+
+# Nostr relay
+nostr-relay-builder = "0.44.0"
+
+# Nostr
+nostr-sdk = "0.44.1"
+nostr-lmdb = "0.44.1"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Configuration
+dotenvy = "0.15"
+clap = { version = "4.5", features = ["derive", "env"] }
+
+# Error handling
+anyhow = "1.0"
+
+# Async traits
+async-trait = "0.1"
+
+# Base64 (for WebSocket handshake)
+base64 = "0.22"
+
+[[bin]]
+name = "ngit-index"
+path = "src/main.rs"
+
+[lib]
+name = "ngit_index"
+path = "src/lib.rs"
