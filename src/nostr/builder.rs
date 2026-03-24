@@ -24,8 +24,16 @@ pub type SharedDatabase = Arc<dyn NostrDatabase>;
 /// Kind 30617 — Repository Announcement (NIP-34): core index content.
 /// Kind 10317 — User GRASP List: reveals which relays a user's repos live on,
 ///              enabling the sync agent to discover new repository relays.
+///
+/// When `domain` is set, kind 30617 announcements that list the indexer's own
+/// domain in their `relays` tag are rejected — this relay is a discovery index,
+/// not a GRASP relay, so listing it as one is incorrect.
 #[derive(Clone, Debug)]
-pub struct IndexWritePolicy;
+pub struct IndexWritePolicy {
+    /// The domain this indexer is hosted on, used to reject announcements that
+    /// mistakenly list it as a GRASP relay. `None` disables the check.
+    pub domain: Option<String>,
+}
 
 /// Validate the format of a kind 30617 repository announcement per NIP-34.
 ///
@@ -69,6 +77,23 @@ pub fn validate_announcement_format(event: &Event) -> Result<(), String> {
     Ok(())
 }
 
+/// Check whether a kind 30617 event lists `domain` in its `relays` tag.
+///
+/// Uses the same trailing-slash-tolerant substring match as ngit-grasp's
+/// `RepositoryAnnouncement::has_relay`.
+pub fn announcement_lists_relay_domain(event: &Event, domain: &str) -> bool {
+    let domain_trimmed = domain.trim_end_matches('/');
+    event
+        .tags
+        .iter()
+        .filter(|t| matches!(t.kind(), TagKind::Relays))
+        .flat_map(|t| t.clone().to_vec().into_iter().skip(1))
+        .any(|url| {
+            let url_trimmed = url.trim_end_matches('/').to_string();
+            url_trimmed.contains(domain_trimmed)
+        })
+}
+
 impl WritePolicy for IndexWritePolicy {
     fn admit_event<'a>(
         &'a self,
@@ -78,6 +103,24 @@ impl WritePolicy for IndexWritePolicy {
         Box::pin(async move {
             match event.kind {
                 Kind::GitRepoAnnouncement => {
+                    // Reject announcements that list this indexer's domain as a relay.
+                    // This relay is a discovery index, not a GRASP relay — listing it
+                    // as one is incorrect and would mislead clients.
+                    if let Some(domain) = &self.domain {
+                        if announcement_lists_relay_domain(event, domain) {
+                            tracing::debug!(
+                                event_id = %event.id.to_hex(),
+                                author = %event.pubkey.to_hex(),
+                                domain = %domain,
+                                "Rejected kind 30617 announcement: lists indexer domain as a relay"
+                            );
+                            return PolicyResult::Reject(format!(
+                                "invalid repository announcement: '{}' is a git nostr indexer, not a GRASP relay — remove it from the 'relays' tag",
+                                domain
+                            ));
+                        }
+                    }
+
                     match validate_announcement_format(event) {
                         Ok(()) => {
                             tracing::debug!(
@@ -165,7 +208,9 @@ pub async fn create_relay(config: &Config) -> Result<RelayWithDatabase> {
 
     let builder = RelayBuilder::default()
         .database(database.clone())
-        .write_policy(IndexWritePolicy)
+        .write_policy(IndexWritePolicy {
+            domain: config.relay_domain.clone(),
+        })
         .rate_limit(RateLimit {
             max_reqs: 500,
             notes_per_minute: 60,
@@ -206,6 +251,8 @@ mod tests {
     fn relays_tag(urls: Vec<&str>) -> Tag {
         Tag::custom(TagKind::Relays, urls.iter().map(|s| s.to_string()))
     }
+
+    // --- validate_announcement_format tests ---
 
     #[test]
     fn valid_announcement_accepted() {
@@ -278,5 +325,144 @@ mod tests {
             ],
         );
         assert!(validate_announcement_format(&event).is_ok());
+    }
+
+    // --- announcement_lists_relay_domain tests ---
+
+    #[test]
+    fn domain_in_relays_tag_detected() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec!["https://grasp.example.com/user/my-repo.git"]),
+                relays_tag(vec!["wss://grasp.example.com", "wss://other.relay.com"]),
+            ],
+        );
+        assert!(announcement_lists_relay_domain(&event, "index.example.com") == false);
+        assert!(announcement_lists_relay_domain(&event, "grasp.example.com"));
+    }
+
+    #[test]
+    fn domain_not_in_relays_tag_not_detected() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec!["https://grasp.example.com/user/my-repo.git"]),
+                relays_tag(vec!["wss://grasp.example.com"]),
+            ],
+        );
+        assert!(!announcement_lists_relay_domain(&event, "index.example.com"));
+    }
+
+    #[test]
+    fn domain_check_tolerates_trailing_slash_in_relay_url() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                relays_tag(vec!["wss://index.example.com/"]),
+            ],
+        );
+        assert!(announcement_lists_relay_domain(&event, "index.example.com"));
+    }
+
+    #[test]
+    fn domain_check_tolerates_trailing_slash_in_domain() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                relays_tag(vec!["wss://index.example.com"]),
+            ],
+        );
+        assert!(announcement_lists_relay_domain(&event, "index.example.com/"));
+    }
+
+    #[test]
+    fn no_relays_tag_returns_false() {
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec!["https://index.example.com/user/my-repo.git"]),
+            ],
+        );
+        assert!(!announcement_lists_relay_domain(&event, "index.example.com"));
+    }
+
+    // --- IndexWritePolicy domain-rejection integration tests ---
+
+    #[tokio::test]
+    async fn policy_rejects_announcement_listing_indexer_as_relay() {
+        use std::net::SocketAddr;
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec!["https://grasp.example.com/user/my-repo.git"]),
+                relays_tag(vec!["wss://index.example.com", "wss://grasp.example.com"]),
+            ],
+        );
+        let policy = IndexWritePolicy {
+            domain: Some("index.example.com".to_string()),
+        };
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let result = policy.admit_event(&event, &addr).await;
+        assert!(
+            matches!(result, PolicyResult::Reject(ref r) if r.contains("GRASP relay")),
+            "expected rejection mentioning GRASP relay"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_accepts_announcement_not_listing_indexer_as_relay() {
+        use std::net::SocketAddr;
+        let keys = make_keys();
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                clone_tag(vec!["https://grasp.example.com/user/my-repo.git"]),
+                relays_tag(vec!["wss://grasp.example.com"]),
+            ],
+        );
+        let policy = IndexWritePolicy {
+            domain: Some("index.example.com".to_string()),
+        };
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let result = policy.admit_event(&event, &addr).await;
+        assert!(
+            matches!(result, PolicyResult::Accept),
+            "expected Accept"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_without_domain_accepts_any_relay_listing() {
+        use std::net::SocketAddr;
+        let keys = make_keys();
+        // Even if the relay URL happens to match something, no domain = no check
+        let event = announcement_event(
+            &keys,
+            vec![
+                d_tag("my-repo"),
+                relays_tag(vec!["wss://anything.example.com"]),
+            ],
+        );
+        let policy = IndexWritePolicy { domain: None };
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let result = policy.admit_event(&event, &addr).await;
+        assert!(
+            matches!(result, PolicyResult::Accept),
+            "expected Accept when no domain configured"
+        );
     }
 }
