@@ -1,4 +1,4 @@
-//! Proactive sync agent for ngit-index.
+//! Proactive sync agent for ngit-indexer.
 //!
 //! ## Overview
 //!

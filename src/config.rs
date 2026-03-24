@@ -18,10 +18,10 @@ impl std::fmt::Display for DatabaseBackend {
     }
 }
 
-/// ngit-index: Nostr relay indexing Git repositories from across the network
+/// ngit-indexer: Nostr relay indexing Git repositories from across the network
 #[derive(Debug, Clone, Parser)]
 #[command(
-    name = "ngit-index",
+    name = "ngit-indexer",
     about = "Nostr relay indexing Git repository announcements"
 )]
 pub struct Config {
@@ -38,7 +38,7 @@ pub struct Config {
     pub database_backend: DatabaseBackend,
 
     /// NIP-11 relay name
-    #[arg(long, env = "RELAY_NAME", default_value = "ngit-index")]
+    #[arg(long, env = "RELAY_NAME", default_value = "ngit-indexer")]
     pub relay_name: String,
 
     /// NIP-11 relay description

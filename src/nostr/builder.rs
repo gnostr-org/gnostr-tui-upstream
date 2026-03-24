@@ -133,7 +133,7 @@ pub struct RelayWithDatabase {
 
 /// Create a configured LocalRelay that indexes repository announcements
 pub async fn create_relay(config: &Config) -> Result<RelayWithDatabase> {
-    tracing::info!("Configuring ngit-index relay...");
+    tracing::info!("Configuring ngit-indexer relay...");
 
     let database: SharedDatabase = match config.database_backend {
         DatabaseBackend::Memory => {

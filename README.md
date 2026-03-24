@@ -1,10 +1,10 @@
-# ngit-index
+# ngit-indexer
 
 A Nostr relay that indexes Git repositories from across the Nostr network, similar to how [purplepag.es](https://purplepag.es) indexes user profiles.
 
 ## Purpose
 
-`ngit-index` is a specialised Nostr relay that crawls the Nostr network to discover and index Git repository announcements (kind 30617) and User GRASP Lists (kind 10317). It serves as a discovery layer for Nostr-native Git repositories, helping clients find repositories and learn which relays hold the related data.
+`ngit-indexer` is a specialised Nostr relay that crawls the Nostr network to discover and index Git repository announcements (kind 30617) and User GRASP Lists (kind 10317). It serves as a discovery layer for Nostr-native Git repositories, helping clients find repositories and learn which relays hold the related data.
 
 ### The Problem
 
@@ -16,13 +16,13 @@ There is no central index — analogous to how early Nostr had no way to look up
 
 ### The Solution
 
-`ngit-index` solves this by:
+`ngit-indexer` solves this by:
 
 1. **Accepting** repository announcements (kind 30617) and User GRASP Lists (kind 10317) from any publisher
 2. **Syncing** these events proactively from repository relays discovered via the relay hints in those events
 3. **Serving** as a read-optimised discovery relay that clients can query to find repositories
 
-Clients can query `ngit-index` with filters like `{"kinds": [30617], "#d": ["my-repo"]}` or `{"kinds": [30617], "authors": ["<pubkey>"]}` to discover repositories without needing to know which relay they live on.
+Clients can query `ngit-indexer` with filters like `{"kinds": [30617], "#d": ["my-repo"]}` or `{"kinds": [30617], "authors": ["<pubkey>"]}` to discover repositories without needing to know which relay they live on.
 
 ## Architecture
 
@@ -60,7 +60,7 @@ This mirrors the approach used in [ngit-grasp](https://gitworkshop.dev/danconway
 
 ## Comparison to purplepag.es
 
-| Feature              | purplepag.es          | ngit-index                        |
+| Feature              | purplepag.es          | ngit-indexer                      |
 |----------------------|-----------------------|-----------------------------------|
 | Indexes              | User profiles (0)     | Git repos (30617) + GRASP lists (10317) |
 | Discovery mechanism  | Crawls relays for profiles | Crawls relays for repo announcements |
@@ -76,7 +76,7 @@ Configuration is via environment variables or CLI flags (CLI takes precedence):
 | `BIND_ADDRESS`        | `--bind-address`        | `0.0.0.0:3000`    | Address to listen on                 |
 | `RELAY_DATA_PATH`     | `--relay-data-path`     | `./data/relay`    | LMDB database directory              |
 | `DATABASE_BACKEND`    | `--database-backend`    | `lmdb`            | `lmdb` or `memory`                   |
-| `RELAY_NAME`          | `--relay-name`          | `ngit-index`      | NIP-11 relay name                    |
+| `RELAY_NAME`          | `--relay-name`          | `ngit-indexer`    | NIP-11 relay name                    |
 | `RELAY_DESCRIPTION`   | `--relay-description`   | (see below)       | NIP-11 relay description             |
 | `RELAY_PUBKEY`        | `--relay-pubkey`        | (empty)           | NIP-11 operator pubkey (hex or npub) |
 | `RELAY_CONTACT`       | `--relay-contact`       | (empty)           | NIP-11 operator contact              |

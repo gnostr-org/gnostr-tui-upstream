@@ -1,11 +1,11 @@
 [package]
-name = "ngit-index"
+name = "ngit-indexer"
 version = "0.1.0"
 edition = "2021"
-authors = ["ngit-index contributors"]
+authors = ["ngit-indexer contributors"]
 license = "MIT"
 description = "A Nostr relay that indexes Git repositories from across the Nostr network"
-repository = "https://gitworkshop.dev/danconwaydev.com/ngit-index"
+repository = "https://gitworkshop.dev/danconwaydev.com/ngit-indexer"
 
 [dependencies]
 # Async runtime
@@ -45,9 +45,9 @@ async-trait = "0.1"
 base64 = "0.22"
 
 [[bin]]
-name = "ngit-index"
+name = "ngit-indexer"
 path = "src/main.rs"
 
 [lib]
-name = "ngit_index"
+name = "ngit_indexer"
 path = "src/lib.rs"

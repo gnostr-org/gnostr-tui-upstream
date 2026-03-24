@@ -1007,7 +1007,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0efe882e02d206d8d279c20eb40e03baf7cb5136a1476dc084a324fbc3ec42d"
 
 [[package]]
-name = "ngit-index"
+name = "ngit-indexer"
 version = "0.1.0"
 dependencies = [
  "anyhow",

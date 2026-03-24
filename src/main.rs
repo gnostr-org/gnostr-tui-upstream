@@ -6,7 +6,7 @@ use tokio::sync::{broadcast, Mutex};
 use tracing::info;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
-use ngit_index::{
+use ngit_indexer::{
     config::Config,
     http,
     nostr,
@@ -24,10 +24,10 @@ async fn main() -> Result<()> {
         .finish();
     tracing::subscriber::set_global_default(subscriber)?;
 
-    info!("Starting ngit-index v{}", env!("CARGO_PKG_VERSION"));
+    info!("Starting ngit-indexer v{}", env!("CARGO_PKG_VERSION"));
     info!("Log level: {}", config.log_level);
     info!("Database backend: {}", config.database_backend);
-    if config.database_backend != ngit_index::config::DatabaseBackend::Memory {
+    if config.database_backend != ngit_indexer::config::DatabaseBackend::Memory {
         info!("Relay data path: {}", config.relay_data_path);
     }
     info!("Bind address: {}", config.bind_address);
@@ -102,6 +102,6 @@ async fn main() -> Result<()> {
     // Signal background tasks to stop
     let _ = shutdown_tx.send(());
 
-    info!("ngit-index stopped");
+    info!("ngit-indexer stopped");
     Ok(())
 }

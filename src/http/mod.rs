@@ -43,7 +43,7 @@ fn nip11_response(config: &Config) -> serde_json::Value {
         "name": config.relay_name,
         "description": config.relay_description,
         "supported_nips": [1, 11, 77],
-        "software": "https://gitworkshop.dev/danconwaydev.com/ngit-index",
+        "software": "https://gitworkshop.dev/danconwaydev.com/ngit-indexer",
         "version": env!("CARGO_PKG_VERSION"),
         "limitation": {
             "payment_required": false,
@@ -132,7 +132,7 @@ fn landing_page_html(config: &Config) -> String {
     </table>
 
     <p class="hint">
-      <a href="https://gitworkshop.dev/danconwaydev.com/ngit-index" style="color:#58a6ff">ngit-index</a>
+      <a href="https://gitworkshop.dev/danconwaydev.com/ngit-indexer" style="color:#58a6ff">ngit-indexer</a>
       v{version}
     </p>
   </main>
