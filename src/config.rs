@@ -20,7 +20,10 @@ impl std::fmt::Display for DatabaseBackend {
 
 /// ngit-index: Nostr relay indexing Git repositories from across the network
 #[derive(Debug, Clone, Parser)]
-#[command(name = "ngit-index", about = "Nostr relay indexing Git repository announcements")]
+#[command(
+    name = "ngit-index",
+    about = "Nostr relay indexing Git repository announcements"
+)]
 pub struct Config {
     /// Address to bind the HTTP/WebSocket server on
     #[arg(long, env = "BIND_ADDRESS", default_value = "0.0.0.0:3000")]
