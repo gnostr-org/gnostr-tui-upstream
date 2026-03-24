@@ -31,7 +31,7 @@ pub struct IndexWritePolicy;
 ///
 /// Returns `Ok(())` if the event is well-formed, or `Err(reason)` describing
 /// the first formatting violation found.
-fn validate_announcement_format(event: &Event) -> Result<(), String> {
+pub fn validate_announcement_format(event: &Event) -> Result<(), String> {
     // Must have a 'd' tag (identifier)
     let has_identifier = event.tags.iter().any(|t| t.kind() == TagKind::d());
     if !has_identifier {

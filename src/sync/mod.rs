@@ -27,7 +27,7 @@ use nostr_sdk::prelude::*;
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::config::Config;
-use crate::nostr::builder::{IndexWritePolicy, SharedDatabase};
+use crate::nostr::builder::{validate_announcement_format, SharedDatabase};
 use nostr_relay_builder::prelude::LocalRelay;
 
 use relay_connection::{RelayConnection, RelayEvent};
@@ -93,7 +93,6 @@ struct RelayState {
 pub struct SyncManager {
     database: SharedDatabase,
     local_relay: LocalRelay,
-    write_policy: IndexWritePolicy,
     blacklist: HashSet<String>,
     /// relay URL → connection state
     relay_states: HashMap<String, RelayState>,
@@ -114,7 +113,6 @@ impl SyncManager {
         Self {
             database,
             local_relay,
-            write_policy: IndexWritePolicy,
             blacklist,
             relay_states: HashMap::new(),
             connections: HashMap::new(),
@@ -305,19 +303,9 @@ impl SyncManager {
         let local_relay = self.local_relay.clone();
         let url_owned = url.to_string();
         let database = self.database.clone();
-        let write_policy = self.write_policy.clone();
 
         tokio::spawn(async move {
-            run_relay_sync(
-                conn,
-                url_owned,
-                local_relay,
-                database,
-                write_policy,
-                disconnect_tx,
-                eose_tx,
-            )
-            .await;
+            run_relay_sync(conn, url_owned, local_relay, database, disconnect_tx, eose_tx).await;
         });
     }
 
@@ -398,7 +386,6 @@ async fn run_relay_sync(
     url: String,
     local_relay: LocalRelay,
     database: SharedDatabase,
-    write_policy: IndexWritePolicy,
     disconnect_tx: mpsc::Sender<DisconnectNote>,
     _eose_tx: mpsc::Sender<EoseNote>,
 ) {
@@ -425,32 +412,16 @@ async fn run_relay_sync(
     );
 
     let historic_done = if conn.supports_negentropy() {
-        run_negentropy_sync(
-            &conn,
-            &url,
-            filter.clone(),
-            &local_relay,
-            &database,
-            &write_policy,
-            &mut event_rx,
-        )
-        .await
+        run_negentropy_sync(&conn, &url, filter.clone(), &local_relay, &database, &mut event_rx)
+            .await
     } else {
         false
     };
 
     if !historic_done {
         // Fall back to REQ+EOSE with pagination
-        run_req_eose_sync(
-            &conn,
-            &url,
-            filter.clone(),
-            &local_relay,
-            &database,
-            &write_policy,
-            &mut event_rx,
-        )
-        .await;
+        run_req_eose_sync(&conn, &url, filter.clone(), &local_relay, &database, &mut event_rx)
+            .await;
     }
 
     // ── Live subscription ──────────────────────────────────────────────────
@@ -467,7 +438,7 @@ async fn run_relay_sync(
     while let Some(event) = event_rx.recv().await {
         match event {
             RelayEvent::Event(ev, _sub_id) => {
-                save_event(&local_relay, &database, &write_policy, &url, *ev).await;
+                save_event(&local_relay, &database, &url, *ev).await;
             }
             RelayEvent::Disconnected | RelayEvent::Shutdown => break,
             _ => {}
@@ -494,7 +465,6 @@ async fn run_negentropy_sync(
     filter: Filter,
     local_relay: &LocalRelay,
     database: &SharedDatabase,
-    write_policy: &IndexWritePolicy,
     event_rx: &mut mpsc::Receiver<RelayEvent>,
 ) -> bool {
     let result = match conn.negentropy_sync_diff(filter).await {
@@ -528,7 +498,7 @@ async fn run_negentropy_sync(
         loop {
             match event_rx.recv().await {
                 Some(RelayEvent::Event(ev, _)) => {
-                    save_event(local_relay, database, write_policy, url, *ev).await;
+                    save_event(local_relay, database, url, *ev).await;
                 }
                 Some(RelayEvent::EndOfStoredEvents(s)) if s == sub_id => break,
                 Some(RelayEvent::Disconnected) | Some(RelayEvent::Shutdown) | None => {
@@ -554,7 +524,6 @@ async fn run_req_eose_sync(
     base_filter: Filter,
     local_relay: &LocalRelay,
     database: &SharedDatabase,
-    write_policy: &IndexWritePolicy,
     event_rx: &mut mpsc::Receiver<RelayEvent>,
 ) {
     let mut until: Option<Timestamp> = None;
@@ -587,7 +556,7 @@ async fn run_req_eose_sync(
                         None => ts,
                     });
                     page_count += 1;
-                    save_event(local_relay, database, write_policy, url, *ev).await;
+                    save_event(local_relay, database, url, *ev).await;
                 }
                 Some(RelayEvent::EndOfStoredEvents(s)) if s == sub_id => break,
                 Some(RelayEvent::Disconnected) | Some(RelayEvent::Shutdown) | None => {
@@ -718,30 +687,39 @@ fn clone_to_relay_url(clone_url: &str) -> Option<String> {
 
 /// Save an event to the local database and broadcast it to WebSocket subscribers.
 ///
-/// We save directly to the database (bypassing the write policy) because events
-/// arriving via sync have already been validated by the remote relay and we trust
-/// the database to deduplicate.  We still only sync the accepted kinds (30617 /
-/// 10317) so the intent of the write policy is preserved.
+/// Validate and save a synced event to the local database, then broadcast it.
+///
+/// Validation is applied directly from the event rather than via the write
+/// policy (which exists for WebSocket clients).  Only kinds 30617 and 10317
+/// are accepted; kind 30617 must also pass NIP-34 format checks.
 async fn save_event(
     local_relay: &LocalRelay,
     database: &SharedDatabase,
-    write_policy: &IndexWritePolicy,
     relay_url: &str,
     event: Event,
 ) {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use nostr_relay_builder::prelude::{PolicyResult, WritePolicy};
-
-    let dummy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-
-    match write_policy.admit_event(&event, &dummy_addr).await {
-        PolicyResult::Accept => {}
-        PolicyResult::Reject(reason) => {
+    match event.kind {
+        Kind::GitRepoAnnouncement => {
+            if let Err(reason) = validate_announcement_format(&event) {
+                tracing::debug!(
+                    relay = %relay_url,
+                    event_id = %event.id,
+                    reason = %reason,
+                    "Dropping malformed kind 30617 announcement"
+                );
+                return;
+            }
+        }
+        k if k == Kind::from(10317u16) => {
+            // Kind 10317 has no structural requirements beyond being the right kind.
+        }
+        _ => {
+            // Unexpected kind — the filter should prevent this, but be defensive.
             tracing::debug!(
                 relay = %relay_url,
                 event_id = %event.id,
-                reason = %reason,
-                "Synced event rejected by write policy"
+                kind = event.kind.as_u16(),
+                "Dropping unexpected event kind from sync"
             );
             return;
         }
