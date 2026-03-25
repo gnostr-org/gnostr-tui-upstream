@@ -32,7 +32,7 @@ use crate::config::Config;
 use crate::nostr::builder::{validate_announcement_format, SharedDatabase};
 use nostr_relay_builder::prelude::LocalRelay;
 
-use health::{create_health_tracker, RelayHealthTracker};
+use health::{create_health_tracker, HealthState, RelayHealthTracker};
 use relay_connection::{RelayConnection, RelayEvent};
 
 /// Shared counter map: relay URL → (announcements, grasp_lists).
@@ -97,13 +97,40 @@ struct RelayState {
     historic_done: bool,
 }
 
+/// Display priority for sorting relay groups: lower number = higher priority.
+pub fn status_sort_key(status: SyncStatus, health: HealthState) -> u8 {
+    match status {
+        SyncStatus::Live => 0,
+        SyncStatus::HistoricSync => 1,
+        SyncStatus::Connecting => 2,
+        SyncStatus::Disconnected => match health {
+            HealthState::Degraded => 3,
+            HealthState::Dead => 5,
+            _ => 4,
+        },
+    }
+}
+
 /// A point-in-time snapshot of a single relay's sync state, for display purposes.
 #[derive(Debug, Clone)]
 pub struct RelayStats {
     pub url: String,
     pub status: SyncStatus,
+    pub health: HealthState,
     pub announcements: u32,
     pub grasp_lists: u32,
+}
+
+impl RelayStats {
+    /// Total event count (announcements + grasp lists).
+    pub fn event_count(&self) -> u32 {
+        self.announcements + self.grasp_lists
+    }
+
+    /// Sort key: primary = status priority, secondary = event count descending.
+    pub fn sort_key(&self) -> (u8, std::cmp::Reverse<u32>) {
+        (status_sort_key(self.status, self.health), std::cmp::Reverse(self.event_count()))
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -289,15 +316,17 @@ impl SyncManager {
             .map(|(url, state)| {
                 let (announcements, grasp_lists) =
                     counts.get(url).copied().unwrap_or((0, 0));
+                let health = self.health_tracker.get_state(url);
                 RelayStats {
                     url: url.clone(),
                     status: state.status,
+                    health,
                     announcements,
                     grasp_lists,
                 }
             })
             .collect();
-        stats.sort_by(|a, b| a.url.cmp(&b.url));
+        stats.sort_by_key(|r| r.sort_key());
         stats
     }
 

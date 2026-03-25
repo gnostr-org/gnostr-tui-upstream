@@ -23,7 +23,7 @@ use nostr_sdk::hashes::{Hash, HashEngine};
 use tokio::net::TcpListener;
 
 use crate::config::Config;
-use crate::sync::{RelayStats, SyncManager, SyncStatus};
+use crate::sync::{health::HealthState, RelayStats, SyncManager, SyncStatus, status_sort_key};
 
 /// CORS headers
 const CORS_ALLOW_ORIGIN: &str = "*";
@@ -65,29 +65,111 @@ fn nip11_response(config: &Config) -> serde_json::Value {
 }
 
 /// Render the sync status badge for a relay.
-fn status_badge(status: SyncStatus) -> &'static str {
+fn status_badge(status: SyncStatus, health: HealthState) -> String {
     match status {
-        SyncStatus::Disconnected => r#"<span style="color:#f85149">disconnected</span>"#,
-        SyncStatus::Connecting  => r#"<span style="color:#e3b341">connecting</span>"#,
-        SyncStatus::HistoricSync => r#"<span style="color:#58a6ff">syncing</span>"#,
-        SyncStatus::Live        => r#"<span style="color:#3fb950">live</span>"#,
+        SyncStatus::Live => r#"<span style="color:#3fb950">live</span>"#.to_string(),
+        SyncStatus::HistoricSync => r#"<span style="color:#58a6ff">syncing</span>"#.to_string(),
+        SyncStatus::Connecting => r#"<span style="color:#e3b341">connecting</span>"#.to_string(),
+        SyncStatus::Disconnected => match health {
+            HealthState::Degraded => r#"<span style="color:#e3b341">degraded</span>"#.to_string(),
+            HealthState::Dead => r#"<span style="color:#6e7681">dead</span>"#.to_string(),
+            _ => r#"<span style="color:#f85149">disconnected</span>"#.to_string(),
+        },
+    }
+}
+
+/// Human-readable label for a status group heading.
+fn group_label(sort_key: u8) -> &'static str {
+    match sort_key {
+        0 => "Live",
+        1 => "Syncing (historic)",
+        2 => "Connecting",
+        3 => "Degraded (backoff)",
+        4 => "Disconnected",
+        5 => "Dead",
+        _ => "Unknown",
+    }
+}
+
+/// Accent colour for a status group heading.
+fn group_color(sort_key: u8) -> &'static str {
+    match sort_key {
+        0 => "#3fb950",
+        1 => "#58a6ff",
+        2 => "#e3b341",
+        3 => "#e3b341",
+        4 => "#f85149",
+        5 => "#6e7681",
+        _ => "#8b949e",
     }
 }
 
 /// Build the HTML landing page
 fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
-    let relay_rows = if relay_stats.is_empty() {
-        String::from(r#"<tr><td colspan="4" style="color:#6e7681;font-style:italic">sync disabled or no relays discovered yet</td></tr>"#)
+    let relay_sections = if relay_stats.is_empty() {
+        String::from(r#"<p style="color:#6e7681;font-style:italic">sync disabled or no relays discovered yet</p>"#)
     } else {
-        relay_stats
+        // Group relays by their sort key (status group).
+        let mut groups: Vec<(u8, Vec<&RelayStats>)> = Vec::new();
+        for r in relay_stats {
+            let key = status_sort_key(r.status, r.health);
+            if let Some(last) = groups.last_mut() {
+                if last.0 == key {
+                    last.1.push(r);
+                    continue;
+                }
+            }
+            groups.push((key, vec![r]));
+        }
+
+        groups
             .iter()
-            .map(|r| {
+            .map(|(key, relays)| {
+                let label = group_label(*key);
+                let color = group_color(*key);
+                let count = relays.len();
+                // Dead group is collapsed by default.
+                let open_attr = if *key == 5 { "" } else { " open" };
+
+                let rows = relays
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "<tr><td><code style=\"font-size:0.8rem\">{url}</code></td><td>{status}</td><td>{ann}</td><td>{grasp}</td></tr>",
+                            url    = r.url,
+                            status = status_badge(r.status, r.health),
+                            ann    = r.announcements,
+                            grasp  = r.grasp_lists,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
                 format!(
-                    "<tr><td><code style=\"font-size:0.8rem\">{url}</code></td><td>{status}</td><td>{ann}</td><td>{grasp}</td></tr>",
-                    url    = r.url,
-                    status = status_badge(r.status),
-                    ann    = r.announcements,
-                    grasp  = r.grasp_lists,
+                    r#"<details{open_attr}>
+  <summary style="cursor:pointer;list-style:none;display:flex;align-items:center;gap:0.5rem;padding:0.4rem 0;user-select:none;">
+    <span style="color:{color};font-weight:600">{label}</span>
+    <span style="color:#6e7681;font-size:0.85rem">({count})</span>
+  </summary>
+  <table>
+    <thead>
+      <tr>
+        <th>Relay</th>
+        <th>Status</th>
+        <th>Announcements (30617)</th>
+        <th>GRASP lists (10317)</th>
+      </tr>
+    </thead>
+    <tbody>
+      {rows}
+    </tbody>
+  </table>
+</details>"#,
+                    open_attr = open_attr,
+                    color = color,
+                    label = label,
+                    count = count,
+                    rows = rows,
                 )
             })
             .collect::<Vec<_>>()
@@ -125,7 +207,7 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
       width: 100%;
       border-collapse: collapse;
       font-size: 0.9rem;
-      margin-bottom: 1.5rem;
+      margin-bottom: 1rem;
     }}
     th, td {{
       text-align: left;
@@ -139,6 +221,14 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
       border-radius: 4px;
       padding: 0.15rem 0.4rem;
       font-size: 0.85rem;
+    }}
+    details {{
+      border-top: 1px solid #21262d;
+      padding: 0.25rem 0;
+      margin-bottom: 0.25rem;
+    }}
+    details[open] summary {{
+      margin-bottom: 0.5rem;
     }}
     .hint {{ font-size: 0.8rem; color: #6e7681; }}
   </style>
@@ -162,19 +252,7 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
     </table>
 
     <h2>Relay sync status</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Relay</th>
-          <th>Status</th>
-          <th>Announcements (30617)</th>
-          <th>GRASP lists (10317)</th>
-        </tr>
-      </thead>
-      <tbody>
-        {relay_rows}
-      </tbody>
-    </table>
+    {relay_sections}
 
     <p class="hint">
       <a href="https://gitworkshop.dev/danconwaydev.com/ngit-indexer" style="color:#58a6ff">ngit-indexer</a>
@@ -186,7 +264,7 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
 "#,
         name = config.effective_relay_name(),
         version = env!("CARGO_PKG_VERSION"),
-        relay_rows = relay_rows,
+        relay_sections = relay_sections,
     )
 }
 
