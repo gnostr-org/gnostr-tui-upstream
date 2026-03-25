@@ -72,6 +72,7 @@ fn status_badge(status: SyncStatus, health: HealthState) -> String {
         SyncStatus::Connecting => r#"<span style="color:#e3b341">connecting</span>"#.to_string(),
         SyncStatus::Disconnected => match health {
             HealthState::Degraded => r#"<span style="color:#e3b341">degraded</span>"#.to_string(),
+            HealthState::Rejected => r#"<span style="color:#bc8cff">rejected</span>"#.to_string(),
             HealthState::Dead => r#"<span style="color:#6e7681">dead</span>"#.to_string(),
             _ => r#"<span style="color:#f85149">disconnected</span>"#.to_string(),
         },
@@ -84,9 +85,10 @@ fn group_label(sort_key: u8) -> &'static str {
         0 => "Live",
         1 => "Syncing (historic)",
         2 => "Connecting",
-        3 => "Degraded (backoff)",
-        4 => "Disconnected",
-        5 => "Dead",
+        3 => "Disconnected",
+        4 => "Degraded (backoff)",
+        5 => "Rejected (auth / policy)",
+        6 => "Dead",
         _ => "Unknown",
     }
 }
@@ -97,9 +99,10 @@ fn group_color(sort_key: u8) -> &'static str {
         0 => "#3fb950",
         1 => "#58a6ff",
         2 => "#e3b341",
-        3 => "#e3b341",
-        4 => "#f85149",
-        5 => "#6e7681",
+        3 => "#8b949e",
+        4 => "#e3b341",
+        5 => "#bc8cff",
+        6 => "#6e7681",
         _ => "#8b949e",
     }
 }
@@ -160,8 +163,8 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
                 let label = group_label(*key);
                 let color = group_color(*key);
                 let count = relays.len();
-                // Dead group is collapsed by default.
-                let open_attr = if *key == 5 { "" } else { " open" };
+                // Rejected and Dead groups are collapsed by default.
+                let open_attr = if *key >= 5 { "" } else { " open" };
 
                 let rows = relays
                     .iter()

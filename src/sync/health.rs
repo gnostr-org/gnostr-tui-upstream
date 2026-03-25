@@ -6,6 +6,7 @@
 //! - **Disconnected** — not connected, no recent failures
 //! - **Degraded** — connection failures present; retrying with exponential backoff
 //! - **Dead** — 24 h+ of continuous failures; retried once per day
+//! - **Rejected** — relay is reachable but actively refuses our queries (auth-required, policy-blocked)
 //!
 //! Adapted from ngit-grasp's `sync/health.rs`.
 
@@ -19,6 +20,10 @@ const DEAD_THRESHOLD_HOURS: u64 = 24;
 
 /// How often dead relays are retried (once per 24 h).
 const DEAD_RETRY_INTERVAL_HOURS: u64 = 24;
+
+/// How often rejected relays are retried (once per 7 days).
+/// Policy changes are rare; no point hammering them.
+const REJECTED_RETRY_INTERVAL_HOURS: u64 = 168;
 
 /// Default base backoff in seconds (first failure waits this long).
 pub const DEFAULT_BASE_BACKOFF_SECS: u64 = 5;
@@ -41,6 +46,11 @@ pub enum HealthState {
     Disconnected,
     Degraded,
     Dead,
+    /// Relay is reachable but actively refuses our queries.
+    ///
+    /// Examples: NIP-42 auth-required, restricted/blocked policy.
+    /// Retried infrequently — the relay is unlikely to change its policy soon.
+    Rejected,
 }
 
 impl std::fmt::Display for HealthState {
@@ -50,6 +60,7 @@ impl std::fmt::Display for HealthState {
             HealthState::Disconnected => write!(f, "disconnected"),
             HealthState::Degraded => write!(f, "degraded"),
             HealthState::Dead => write!(f, "dead"),
+            HealthState::Rejected => write!(f, "rejected"),
         }
     }
 }
@@ -67,11 +78,19 @@ pub struct RelayHealth {
     pub last_success_time: Option<Instant>,
     /// Earliest time the next connection attempt should be made.
     pub next_retry_at: Option<Instant>,
+    /// Set when the relay actively rejected our subscription (auth / policy).
+    /// Cleared on a successful historic sync.
+    pub rejected: bool,
 }
 
 impl RelayHealth {
     /// Compute the current health state from stored data.
     pub fn state(&self) -> HealthState {
+        // Rejected takes priority — the relay is reachable but won't serve us.
+        if self.rejected {
+            return HealthState::Rejected;
+        }
+
         let now = Instant::now();
 
         // Dead: 24 h+ of continuous failures.
@@ -138,7 +157,7 @@ impl RelayHealthTracker {
 
     // ── State transitions ─────────────────────────────────────────────────────
 
-    /// Record a successful connection.  Clears all failure state.
+    /// Record a successful historic sync.  Clears all failure and rejection state.
     pub fn record_success(&self, relay_url: &str) {
         let now = Instant::now();
         let mut entry = self.health.entry(relay_url.to_string()).or_default();
@@ -152,9 +171,34 @@ impl RelayHealthTracker {
         h.last_failure_time = None;
         h.last_success_time = Some(now);
         h.next_retry_at = None;
+        h.rejected = false;
 
         if old_state != HealthState::Healthy && old_state != HealthState::Disconnected {
             tracing::info!(relay = %relay_url, was = %old_state, "Relay recovered");
+        }
+    }
+
+    /// Record that the relay actively rejected our subscription.
+    ///
+    /// Sets the `Rejected` health state and schedules a retry after
+    /// [`REJECTED_RETRY_INTERVAL_HOURS`] — policy changes are rare.
+    pub fn record_rejection(&self, relay_url: &str) {
+        let now = Instant::now();
+        let mut entry = self.health.entry(relay_url.to_string()).or_default();
+        let h = entry.value_mut();
+
+        let was_already_rejected = h.rejected;
+        h.connected = false;
+        h.rejected = true;
+        h.next_retry_at = Some(now + Duration::from_secs(REJECTED_RETRY_INTERVAL_HOURS * 3600));
+
+        if !was_already_rejected {
+            tracing::warn!(
+                relay = %relay_url,
+                retry_hours = REJECTED_RETRY_INTERVAL_HOURS,
+                "Relay rejected our subscription — will retry in {} h",
+                REJECTED_RETRY_INTERVAL_HOURS
+            );
         }
     }
 
@@ -338,5 +382,37 @@ mod tests {
         t.record_failure(url);
         assert_eq!(t.get_state(url), HealthState::Degraded);
         assert!(!t.is_dead(url));
+    }
+
+    #[test]
+    fn rejected_state_after_rejection() {
+        let t = RelayHealthTracker::with_defaults();
+        let url = "wss://auth.example.com";
+        t.record_rejection(url);
+        assert_eq!(t.get_state(url), HealthState::Rejected);
+        // Should not be retried immediately.
+        assert!(!t.should_attempt(url));
+        assert!(t.remaining_backoff(url).is_some());
+    }
+
+    #[test]
+    fn success_clears_rejected_flag() {
+        let t = RelayHealthTracker::with_defaults();
+        let url = "wss://auth.example.com";
+        t.record_rejection(url);
+        assert_eq!(t.get_state(url), HealthState::Rejected);
+        t.record_success(url);
+        let h = t.health.get(url).unwrap();
+        assert!(!h.rejected);
+    }
+
+    #[test]
+    fn rejected_takes_priority_over_failure_streak() {
+        let t = RelayHealthTracker::with_defaults();
+        let url = "wss://auth.example.com";
+        // Simulate: relay was degraded, then we detected a rejection.
+        t.record_failure(url);
+        t.record_rejection(url);
+        assert_eq!(t.get_state(url), HealthState::Rejected);
     }
 }

@@ -33,7 +33,7 @@ use crate::nostr::builder::{validate_announcement_format, SharedDatabase};
 use nostr_relay_builder::prelude::LocalRelay;
 
 use health::{create_health_tracker, HealthState, RelayHealthTracker};
-use relay_connection::{RelayConnection, RelayEvent};
+use relay_connection::{RelayConnection, RelayEvent, RejectionReason};
 
 /// Shared counter map: relay URL → (announcements, grasp_lists, deletions).
 /// Written by per-relay sync tasks, read by the HTTP handler.
@@ -104,9 +104,10 @@ pub fn status_sort_key(status: SyncStatus, health: HealthState) -> u8 {
         SyncStatus::HistoricSync => 1,
         SyncStatus::Connecting => 2,
         SyncStatus::Disconnected => match health {
-            HealthState::Degraded => 3,
-            HealthState::Dead => 5,
-            _ => 4,
+            HealthState::Healthy | HealthState::Disconnected => 3,
+            HealthState::Degraded => 4,
+            HealthState::Rejected => 5,
+            HealthState::Dead => 6,
         },
     }
 }
@@ -499,6 +500,17 @@ impl SyncManager {
 // Per-relay sync task
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Outcome of a single REQ+EOSE historic sync pass.
+#[derive(Debug, PartialEq, Eq)]
+enum SyncOutcome {
+    /// All pages fetched successfully.
+    Complete,
+    /// Relay actively rejected the subscription (auth / policy).
+    Rejected(RejectionReason),
+    /// Connection dropped unexpectedly before EOSE.
+    Disconnected,
+}
+
 /// Runs the full sync lifecycle for a single relay in its own task.
 ///
 /// 1. Connect.
@@ -525,7 +537,10 @@ async fn run_relay_sync(
         return;
     }
 
-    health_tracker.record_success(&url);
+    // Do not record success yet — wait until historic sync completes.  If the
+    // relay requires auth or closes the connection immediately after our first
+    // REQ, we want the failure streak to accumulate so the relay eventually
+    // goes Dead rather than being retried indefinitely.
 
     let _ = status_tx
         .send(StatusNote {
@@ -565,10 +580,40 @@ async fn run_relay_sync(
         map.insert(url.clone(), (0, 0, 0));
     }
 
-    run_req_eose_sync(&conn, &url, announce_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
+    let announce_outcome = run_req_eose_sync(&conn, &url, announce_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
         .await;
-    run_req_eose_sync(&conn, &url, deletion_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
-        .await;
+
+    // Propagate rejection / disconnect before attempting the deletion phase.
+    let deletion_outcome = match announce_outcome {
+        SyncOutcome::Complete => {
+            run_req_eose_sync(&conn, &url, deletion_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
+                .await
+        }
+        other => other,
+    };
+
+    match deletion_outcome {
+        SyncOutcome::Complete => {
+            // Historic sync completed successfully — the relay is usable.
+            health_tracker.record_success(&url);
+        }
+        SyncOutcome::Rejected(reason) => {
+            tracing::info!(relay = %url, %reason, "Historic sync rejected; relay is reachable but won't serve us");
+            health_tracker.record_rejection(&url);
+            let _ = disconnect_tx
+                .send(DisconnectNote { relay_url: url })
+                .await;
+            return;
+        }
+        SyncOutcome::Disconnected => {
+            tracing::info!(relay = %url, "Historic sync interrupted by disconnect; recording failure");
+            health_tracker.record_failure(&url);
+            let _ = disconnect_tx
+                .send(DisconnectNote { relay_url: url })
+                .await;
+            return;
+        }
+    }
 
     let _ = status_tx
         .send(StatusNote {
@@ -630,6 +675,9 @@ async fn run_relay_sync(
 
 /// Fetch all historic events using REQ+EOSE, paginating via `until` when a
 /// page returns `PAGE_SIZE` or more events.
+///
+/// Returns a [`SyncOutcome`] indicating whether the sync completed, was
+/// rejected by the relay (auth / policy), or was interrupted by a disconnect.
 async fn run_req_eose_sync(
     conn: &RelayConnection,
     url: &str,
@@ -638,7 +686,7 @@ async fn run_req_eose_sync(
     database: &SharedDatabase,
     counters: &RelayCounters,
     event_rx: &mut mpsc::Receiver<RelayEvent>,
-) {
+) -> SyncOutcome {
     let mut until: Option<Timestamp> = None;
     let mut total = 0usize;
 
@@ -652,7 +700,7 @@ async fn run_req_eose_sync(
             Ok(id) => id,
             Err(e) => {
                 tracing::warn!(relay = %url, error = %e, "REQ+EOSE subscribe failed");
-                return;
+                return SyncOutcome::Disconnected;
             }
         };
 
@@ -672,9 +720,13 @@ async fn run_req_eose_sync(
                     save_event(local_relay, database, url, counters, *ev).await;
                 }
                 Some(RelayEvent::EndOfStoredEvents(s)) if s == sub_id => break,
+                Some(RelayEvent::Rejected(reason)) => {
+                    tracing::info!(relay = %url, %reason, "REQ+EOSE sync rejected by relay");
+                    return SyncOutcome::Rejected(reason);
+                }
                 Some(RelayEvent::Disconnected) | Some(RelayEvent::Shutdown) | None => {
                     tracing::info!(relay = %url, total, "REQ+EOSE sync interrupted by disconnect");
-                    return;
+                    return SyncOutcome::Disconnected;
                 }
                 _ => {}
             }
@@ -696,6 +748,7 @@ async fn run_req_eose_sync(
     }
 
     tracing::info!(relay = %url, total, "REQ+EOSE historic sync complete");
+    SyncOutcome::Complete
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

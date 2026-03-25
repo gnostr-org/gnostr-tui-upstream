@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nostr_sdk::prelude::*;
+use nostr_sdk::prelude::MachineReadablePrefix;
 use tokio::sync::mpsc;
 
 use crate::nostr::builder::SharedDatabase;
@@ -20,12 +21,35 @@ use crate::nostr::builder::SharedDatabase;
 // Public types
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Why a relay refused to serve our subscription.
+///
+/// Detected from `CLOSED` messages with machine-readable prefixes (NIP-01 /
+/// NIP-42) and from the SDK's `AuthenticationFailed` notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionReason {
+    /// Relay requires NIP-42 authentication (`auth-required:`).
+    AuthRequired,
+    /// Relay policy blocks our query (`restricted:` or `blocked:`).
+    PolicyBlocked,
+}
+
+impl std::fmt::Display for RejectionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RejectionReason::AuthRequired => write!(f, "auth-required"),
+            RejectionReason::PolicyBlocked => write!(f, "policy-blocked"),
+        }
+    }
+}
+
 /// Events forwarded from the relay notification loop to the SyncManager.
 #[derive(Debug)]
 pub enum RelayEvent {
     Event(Box<Event>, SubscriptionId),
     EndOfStoredEvents(SubscriptionId),
     Notice(String),
+    /// Relay is reachable but actively rejected our subscription.
+    Rejected(RejectionReason),
     Disconnected,
     Shutdown,
 }
@@ -170,8 +194,27 @@ impl RelayConnection {
                             }
                             let _ = tx.send(RelayEvent::Notice(msg.to_string())).await;
                         }
+                        RelayMessage::Closed { message, .. } => {
+                            // Detect machine-readable rejection prefixes on CLOSED messages.
+                            if let Some(reason) = rejection_reason_from_closed(&message) {
+                                tracing::info!(
+                                    relay = %url,
+                                    reason = %reason,
+                                    message = %message,
+                                    "Relay rejected subscription"
+                                );
+                                let _ = tx.send(RelayEvent::Rejected(reason)).await;
+                            }
+                            // Always continue — the relay may send more messages or
+                            // disconnect cleanly afterward.
+                        }
                         _ => {}
                     },
+                    RelayNotification::AuthenticationFailed => {
+                        // NIP-42: relay sent AUTH challenge but we didn't authenticate.
+                        tracing::info!(relay = %url, "Relay requires authentication (NIP-42)");
+                        let _ = tx.send(RelayEvent::Rejected(RejectionReason::AuthRequired)).await;
+                    }
                     RelayNotification::RelayStatus { status } => match status {
                         RelayStatus::Disconnected | RelayStatus::Terminated => {
                             tracing::info!(relay = %url, "Relay disconnected");
@@ -297,9 +340,67 @@ impl RelayConnection {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Map a `CLOSED` message string to a [`RejectionReason`], if the prefix
+/// indicates the relay is alive but refusing our subscription.
+///
+/// Returns `None` for prefixes that don't indicate a policy rejection (e.g.
+/// `error:`, `rate-limited:`, `duplicate:`).
+pub fn rejection_reason_from_closed(message: &str) -> Option<RejectionReason> {
+    match MachineReadablePrefix::parse(message) {
+        Some(MachineReadablePrefix::AuthRequired) => Some(RejectionReason::AuthRequired),
+        Some(MachineReadablePrefix::Restricted) | Some(MachineReadablePrefix::Blocked) => {
+            Some(RejectionReason::PolicyBlocked)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejection_reason_auth_required() {
+        assert_eq!(
+            rejection_reason_from_closed("auth-required: you must authenticate"),
+            Some(RejectionReason::AuthRequired)
+        );
+    }
+
+    #[test]
+    fn rejection_reason_restricted() {
+        assert_eq!(
+            rejection_reason_from_closed("restricted: this relay is private"),
+            Some(RejectionReason::PolicyBlocked)
+        );
+    }
+
+    #[test]
+    fn rejection_reason_blocked() {
+        assert_eq!(
+            rejection_reason_from_closed("blocked: invalid query, must have 'h' tag"),
+            Some(RejectionReason::PolicyBlocked)
+        );
+    }
+
+    #[test]
+    fn rejection_reason_none_for_error() {
+        assert_eq!(rejection_reason_from_closed("error: internal server error"), None);
+    }
+
+    #[test]
+    fn rejection_reason_none_for_rate_limited() {
+        assert_eq!(rejection_reason_from_closed("rate-limited: slow down"), None);
+    }
+
+    #[test]
+    fn rejection_reason_none_for_unknown() {
+        assert_eq!(rejection_reason_from_closed("something unexpected"), None);
+    }
 
     #[test]
     fn normalize_url_adds_wss() {
