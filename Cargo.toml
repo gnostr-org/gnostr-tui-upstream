@@ -38,6 +38,9 @@ clap = { version = "4.5", features = ["derive", "env"] }
 # URL parsing
 url = "2"
 
+# Concurrent hash map (for relay health tracker)
+dashmap = "6"
+
 # Error handling
 anyhow = "1.0"
 

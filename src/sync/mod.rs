@@ -17,6 +17,7 @@
 //! 4. Saves every received event to the local relay (which applies the write
 //!    policy and broadcasts to connected WebSocket clients).
 
+pub mod health;
 pub mod relay_connection;
 
 use std::collections::{HashMap, HashSet};
@@ -31,6 +32,7 @@ use crate::config::Config;
 use crate::nostr::builder::{validate_announcement_format, SharedDatabase};
 use nostr_relay_builder::prelude::LocalRelay;
 
+use health::{create_health_tracker, RelayHealthTracker};
 use relay_connection::{RelayConnection, RelayEvent};
 
 /// Shared counter map: relay URL → (announcements, grasp_lists).
@@ -47,8 +49,8 @@ const PAGE_SIZE: usize = 500;
 /// Timeout for initial relay connection attempts.
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 
-/// Delay before retrying a failed relay connection.
-const RECONNECT_DELAY_SECS: u64 = 60;
+/// How often the reconnect timer checks for relays that are ready to retry.
+const HEALTH_CHECK_INTERVAL_SECS: u64 = 10;
 
 /// Kinds we index and sync (announcements + GRASP lists).
 const SYNC_KINDS: [u16; 2] = [30617, 10317];
@@ -124,6 +126,8 @@ pub struct SyncManager {
     status_tx: Option<mpsc::Sender<StatusNote>>,
     /// Shared counter map written by per-relay tasks, readable without locking SyncManager.
     counters: RelayCounters,
+    /// Exponential backoff and dead-relay detection.
+    health_tracker: Arc<RelayHealthTracker>,
 }
 
 impl SyncManager {
@@ -143,6 +147,7 @@ impl SyncManager {
             eose_tx: None,
             status_tx: None,
             counters: Arc::new(RwLock::new(HashMap::new())),
+            health_tracker: create_health_tracker(),
         }
     }
 
@@ -371,9 +376,21 @@ impl SyncManager {
         let url_owned = url.to_string();
         let database = self.database.clone();
         let counters = self.counters.clone();
+        let health_tracker = self.health_tracker.clone();
 
         tokio::spawn(async move {
-            run_relay_sync(conn, url_owned, local_relay, database, counters, disconnect_tx, eose_tx, status_tx).await;
+            run_relay_sync(
+                conn,
+                url_owned,
+                local_relay,
+                database,
+                counters,
+                health_tracker,
+                disconnect_tx,
+                eose_tx,
+                status_tx,
+            )
+            .await;
         });
     }
 
@@ -389,7 +406,7 @@ impl SyncManager {
             state.min_created_at = None;
             state.page_event_count = 0;
         }
-        tracing::info!(relay = %url, "Relay disconnected; will retry in {}s", RECONNECT_DELAY_SECS);
+        tracing::info!(relay = %url, "Relay disconnected; reconnect timer will retry with backoff");
 
         // Schedule reconnect
         let url_owned = url.to_string();
@@ -464,6 +481,7 @@ async fn run_relay_sync(
     local_relay: LocalRelay,
     database: SharedDatabase,
     counters: RelayCounters,
+    health_tracker: Arc<RelayHealthTracker>,
     disconnect_tx: mpsc::Sender<DisconnectNote>,
     _eose_tx: mpsc::Sender<EoseNote>,
     status_tx: mpsc::Sender<StatusNote>,
@@ -471,9 +489,12 @@ async fn run_relay_sync(
     // ── Connect ────────────────────────────────────────────────────────────
     if let Err(e) = conn.connect(CONNECT_TIMEOUT_SECS).await {
         tracing::warn!(relay = %url, error = %e, "Failed to connect");
+        health_tracker.record_failure(&url);
         let _ = disconnect_tx.send(DisconnectNote { relay_url: url }).await;
         return;
     }
+
+    health_tracker.record_success(&url);
 
     let _ = status_tx
         .send(StatusNote {
@@ -541,14 +562,27 @@ async fn run_relay_sync(
     }
 
     // ── Drain live events ──────────────────────────────────────────────────
+    let mut clean_shutdown = false;
     while let Some(event) = event_rx.recv().await {
         match event {
             RelayEvent::Event(ev, _sub_id) => {
                 save_event(&local_relay, &database, &url, &counters, *ev).await;
             }
-            RelayEvent::Disconnected | RelayEvent::Shutdown => break,
+            RelayEvent::Shutdown => {
+                clean_shutdown = true;
+                break;
+            }
+            RelayEvent::Disconnected => break,
             _ => {}
         }
+    }
+
+    // Record the disconnect in the health tracker so the reconnect timer
+    // knows whether to apply backoff or just mark it disconnected.
+    if clean_shutdown {
+        health_tracker.record_disconnect(&url);
+    } else {
+        health_tracker.record_failure(&url);
     }
 
     let _ = disconnect_tx
@@ -989,23 +1023,41 @@ async fn apply_deletion_request(database: &SharedDatabase, relay_url: &str, dele
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Background task that periodically reconnects disconnected relays.
+///
+/// Checks every [`HEALTH_CHECK_INTERVAL_SECS`] seconds.  For each relay that
+/// is `Disconnected` it asks the health tracker whether the backoff period has
+/// elapsed before spawning a new connection.  Dead relays (24 h+ of failures)
+/// are retried once per day; healthy/degraded relays use exponential backoff.
 pub async fn run_reconnect_timer(
     manager: Arc<Mutex<SyncManager>>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
-    let interval = Duration::from_secs(RECONNECT_DELAY_SECS);
+    let interval = Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS);
     loop {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {
                 let mut m = manager.lock().await;
-                let disconnected: Vec<String> = m
+                let candidates: Vec<String> = m
                     .relay_states
                     .iter()
                     .filter(|(_, s)| s.status == SyncStatus::Disconnected)
                     .map(|(url, _)| url.clone())
                     .collect();
-                for url in disconnected {
-                    m.spawn_connection(&url).await;
+
+                for url in candidates {
+                    if m.health_tracker.should_attempt(&url) {
+                        let state = m.health_tracker.get_state(&url);
+                        if state == health::HealthState::Dead {
+                            tracing::info!(relay = %url, "Retrying dead relay (once-per-day attempt)");
+                        }
+                        m.spawn_connection(&url).await;
+                    } else if let Some(remaining) = m.health_tracker.remaining_backoff(&url) {
+                        tracing::debug!(
+                            relay = %url,
+                            backoff_secs = remaining.as_secs(),
+                            "Relay in backoff, skipping reconnect"
+                        );
+                    }
                 }
             }
             _ = shutdown_rx.recv() => break,
