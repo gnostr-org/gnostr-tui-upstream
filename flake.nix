@@ -1,6 +1,6 @@
 {
   description =
-    "ngit-index - Nostr relay indexing Git repository announcements";
+    "ngit-indexer - Nostr relay indexing Git repository announcements";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -24,7 +24,7 @@
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
 
           shellHook = ''
-            echo "ngit-index development environment"
+            echo "ngit-indexer development environment"
             echo "Rust version: $(rustc --version)"
             echo ""
             echo "Quick commands:"
