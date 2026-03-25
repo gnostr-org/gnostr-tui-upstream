@@ -35,9 +35,9 @@ use nostr_relay_builder::prelude::LocalRelay;
 use health::{create_health_tracker, HealthState, RelayHealthTracker};
 use relay_connection::{RelayConnection, RelayEvent};
 
-/// Shared counter map: relay URL → (announcements, grasp_lists).
+/// Shared counter map: relay URL → (announcements, grasp_lists, deletions).
 /// Written by per-relay sync tasks, read by the HTTP handler.
-pub type RelayCounters = Arc<RwLock<HashMap<String, (u32, u32)>>>;
+pub type RelayCounters = Arc<RwLock<HashMap<String, (u32, u32, u32)>>>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -119,12 +119,13 @@ pub struct RelayStats {
     pub health: HealthState,
     pub announcements: u32,
     pub grasp_lists: u32,
+    pub deletions: u32,
 }
 
 impl RelayStats {
-    /// Total event count (announcements + grasp lists).
+    /// Total event count (announcements + grasp lists + deletions).
     pub fn event_count(&self) -> u32 {
-        self.announcements + self.grasp_lists
+        self.announcements + self.grasp_lists + self.deletions
     }
 
     /// Sort key: primary = status priority, secondary = event count descending.
@@ -314,8 +315,8 @@ impl SyncManager {
             .relay_states
             .iter()
             .map(|(url, state)| {
-                let (announcements, grasp_lists) =
-                    counts.get(url).copied().unwrap_or((0, 0));
+                let (announcements, grasp_lists, deletions) =
+                    counts.get(url).copied().unwrap_or((0, 0, 0));
                 let health = self.health_tracker.get_state(url);
                 RelayStats {
                     url: url.clone(),
@@ -323,6 +324,7 @@ impl SyncManager {
                     health,
                     announcements,
                     grasp_lists,
+                    deletions,
                 }
             })
             .collect();
@@ -560,7 +562,7 @@ async fn run_relay_sync(
     // exactly what we see during this sync session.
     {
         let mut map = counters.write().await;
-        map.insert(url.clone(), (0, 0));
+        map.insert(url.clone(), (0, 0, 0));
     }
 
     run_req_eose_sync(&conn, &url, announce_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
@@ -862,6 +864,12 @@ async fn save_event(
         // deleted announcement if it arrives again later.
         match database.save_event(&event).await {
             Ok(_) => {
+                // Count the deletion request.
+                {
+                    let mut map = counters.write().await;
+                    let entry = map.entry(relay_url.to_string()).or_insert((0, 0, 0));
+                    entry.2 += 1;
+                }
                 local_relay.notify_event(event);
             }
             Err(e) => {
@@ -905,7 +913,7 @@ async fn save_event(
     // Increment the counter for this relay regardless of DB dedup status.
     {
         let mut map = counters.write().await;
-        let entry = map.entry(relay_url.to_string()).or_insert((0, 0));
+        let entry = map.entry(relay_url.to_string()).or_insert((0, 0, 0));
         if is_announcement {
             entry.0 += 1;
         } else {

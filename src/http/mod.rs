@@ -106,6 +106,38 @@ fn group_color(sort_key: u8) -> &'static str {
 
 /// Build the HTML landing page
 fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
+    // Overall totals across all relays (may double-count events seen on multiple relays).
+    let total_announcements: u32 = relay_stats.iter().map(|r| r.announcements).sum();
+    let total_grasp: u32 = relay_stats.iter().map(|r| r.grasp_lists).sum();
+    let total_deletions: u32 = relay_stats.iter().map(|r| r.deletions).sum();
+    let total_relays = relay_stats.len();
+
+    let breakdown_section = if total_relays > 0 {
+        format!(
+            r#"<table>
+      <tr><th>Indexed kinds</th><td>
+        <code>30617</code> repository announcements &amp;
+        <code>10317</code> user GRASP lists
+      </td></tr>
+      <tr><th>Repo announcements (30617)</th><td>{total_announcements}</td></tr>
+      <tr><th>GRASP lists (10317)</th><td>{total_grasp}</td></tr>
+      <tr><th>Deletion requests (5, tagged 30617)</th><td>{total_deletions} <span style="color:#6e7681;font-size:0.85rem">— kind 5 events with a <code>#k</code> tag referencing kind 30617</span></td></tr>
+      <tr><th>Relays tracked</th><td>{total_relays}</td></tr>
+    </table>"#,
+            total_announcements = total_announcements,
+            total_grasp = total_grasp,
+            total_deletions = total_deletions,
+            total_relays = total_relays,
+        )
+    } else {
+        r#"<table>
+      <tr><th>Indexed kinds</th><td>
+        <code>30617</code> repository announcements &amp;
+        <code>10317</code> user GRASP lists
+      </td></tr>
+    </table>"#.to_string()
+    };
+
     let relay_sections = if relay_stats.is_empty() {
         String::from(r#"<p style="color:#6e7681;font-style:italic">sync disabled or no relays discovered yet</p>"#)
     } else {
@@ -135,11 +167,12 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
                     .iter()
                     .map(|r| {
                         format!(
-                            "<tr><td><code style=\"font-size:0.8rem\">{url}</code></td><td>{status}</td><td>{ann}</td><td>{grasp}</td></tr>",
+                            "<tr><td><code style=\"font-size:0.8rem\">{url}</code></td><td>{status}</td><td>{ann}</td><td>{grasp}</td><td>{del}</td></tr>",
                             url    = r.url,
                             status = status_badge(r.status, r.health),
                             ann    = r.announcements,
                             grasp  = r.grasp_lists,
+                            del    = r.deletions,
                         )
                     })
                     .collect::<Vec<_>>()
@@ -158,6 +191,7 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
         <th>Status</th>
         <th>Announcements (30617)</th>
         <th>GRASP lists (10317)</th>
+        <th>Deletion requests (5, tagged 30617)</th>
       </tr>
     </thead>
     <tbody>
@@ -243,13 +277,7 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
       indexes user profiles.
     </p>
 
-    <table>
-      <tr><th>Connect</th><td><code>wss://&lt;this-host&gt;</code></td></tr>
-      <tr><th>Indexed kinds</th><td>
-        <code>30617</code> repository announcements &amp;
-        <code>10317</code> user GRASP lists
-      </td></tr>
-    </table>
+    {breakdown_section}
 
     <h2>Relay sync status</h2>
     {relay_sections}
@@ -264,6 +292,7 @@ fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
 "#,
         name = config.effective_relay_name(),
         version = env!("CARGO_PKG_VERSION"),
+        breakdown_section = breakdown_section,
         relay_sections = relay_sections,
     )
 }
