@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use nostr_sdk::prelude::*;
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use ::url::Url;
 
 use crate::config::Config;
 use crate::nostr::builder::{validate_announcement_format, SharedDatabase};
@@ -693,30 +694,36 @@ fn normalise_relay_url(url: &str) -> String {
 /// Returns `Some(reason)` if the relay URL should be skipped, `None` if it is acceptable.
 ///
 /// Skipped cases:
-/// - Non-`wss://` URLs (no scheme, `ws://`, or anything else)
-/// - `.onion` hostnames (Tor hidden services — not reachable from a clearnet indexer)
-/// - `localhost` or `127.0.0.1` or `::1` (loopback addresses)
+/// - Fails to parse as a valid URL
+/// - Scheme is not `wss://`
+/// - Contains a query string (e.g. `?broadcast=true`)
+/// - `.onion` hostname (Tor hidden services — not reachable from a clearnet indexer)
+/// - `localhost`, `127.0.0.1`, or `::1` loopback address
 fn should_skip_relay(url: &str) -> Option<&'static str> {
-    // Only wss:// is acceptable.
-    let host_part = match url.strip_prefix("wss://") {
-        Some(rest) => rest,
-        None => return Some("not a wss:// URL"),
+    let parsed = match Url::parse(url) {
+        Ok(u) => u,
+        Err(_) => return Some("invalid URL"),
     };
-    // Take only the host[:port] portion, ignoring any path.
-    let host = host_part.split('/').next().unwrap_or(host_part);
-    // Strip port if present.
-    let host_no_port = if let Some(h) = host.strip_prefix('[') {
-        // IPv6 literal: [::1]:port or [::1]
-        h.split(']').next().unwrap_or(h)
-    } else {
-        host.split(':').next().unwrap_or(host)
-    };
-
-    if host_no_port.ends_with(".onion") {
+    if parsed.scheme() != "wss" {
+        return Some("not a wss:// URL");
+    }
+    if parsed.query().is_some() {
+        return Some("URL contains query parameters");
+    }
+    let host_str = parsed.host_str().unwrap_or("");
+    // A comma in the host means the value is a comma-separated list, not a URL.
+    if host_str.contains(',') {
+        return Some("invalid host (comma-separated list?)");
+    }
+    if host_str.ends_with(".onion") {
         return Some(".onion address");
     }
-    if matches!(host_no_port, "localhost" | "127.0.0.1" | "::1") {
-        return Some("loopback address");
+    // Use the parsed Host enum so IPv6 addresses are matched without brackets.
+    match parsed.host() {
+        Some(::url::Host::Domain(h)) if h == "localhost" => return Some("loopback address"),
+        Some(::url::Host::Ipv4(ip)) if ip.is_loopback() => return Some("loopback address"),
+        Some(::url::Host::Ipv6(ip)) if ip.is_loopback() => return Some("loopback address"),
+        _ => {}
     }
     None
 }
@@ -1067,6 +1074,16 @@ mod tests {
     // ── should_skip_relay ─────────────────────────────────────────────────────
 
     #[test]
+    fn skip_invalid_url() {
+        // Comma-separated list is not a valid URL.
+        assert!(should_skip_relay(
+            "wss://relay.ngit.dev,wss://gitnostr.com,wss://relay.damus.io"
+        )
+        .is_some());
+        assert!(should_skip_relay("not a url at all").is_some());
+    }
+
+    #[test]
     fn skip_no_scheme() {
         assert!(should_skip_relay("relay.example.com").is_some());
     }
@@ -1075,6 +1092,15 @@ mod tests {
     fn skip_ws_scheme() {
         assert!(should_skip_relay("ws://relay.example.com").is_some());
         assert!(should_skip_relay("ws://relay.example.com:8080").is_some());
+    }
+
+    #[test]
+    fn skip_query_parameters() {
+        assert!(should_skip_relay(
+            "wss://filter.nostr.wine/npub1abc?broadcast=true"
+        )
+        .is_some());
+        assert!(should_skip_relay("wss://relay.example.com/?foo=bar").is_some());
     }
 
     #[test]
