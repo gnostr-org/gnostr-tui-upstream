@@ -65,6 +65,11 @@ struct EoseNote {
     sub_id: SubscriptionId,
 }
 
+struct StatusNote {
+    relay_url: String,
+    status: SyncStatus,
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Relay state
 // ─────────────────────────────────────────────────────────────────────────────
@@ -115,6 +120,7 @@ pub struct SyncManager {
     pending_subs: HashMap<String, HashSet<SubscriptionId>>,
     disconnect_tx: Option<mpsc::Sender<DisconnectNote>>,
     eose_tx: Option<mpsc::Sender<EoseNote>>,
+    status_tx: Option<mpsc::Sender<StatusNote>>,
     /// Shared counter map written by per-relay tasks, readable without locking SyncManager.
     counters: RelayCounters,
 }
@@ -134,6 +140,7 @@ impl SyncManager {
             pending_subs: HashMap::new(),
             disconnect_tx: None,
             eose_tx: None,
+            status_tx: None,
             counters: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -151,11 +158,13 @@ impl SyncManager {
     ) {
         let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<DisconnectNote>(64);
         let (eose_tx, mut eose_rx) = mpsc::channel::<EoseNote>(256);
+        let (status_tx, mut status_rx) = mpsc::channel::<StatusNote>(256);
 
         {
             let mut m = manager.lock().await;
             m.disconnect_tx = Some(disconnect_tx);
             m.eose_tx = Some(eose_tx);
+            m.status_tx = Some(status_tx);
         }
 
         // ── 1. Seed relay set from existing DB events ──────────────────────
@@ -224,6 +233,10 @@ impl SyncManager {
                 Some(note) = eose_rx.recv() => {
                     let mut m = manager.lock().await;
                     m.handle_eose(&note.relay_url, note.sub_id).await;
+                }
+                Some(note) = status_rx.recv() => {
+                    let mut m = manager.lock().await;
+                    m.handle_status_update(&note.relay_url, note.status);
                 }
                 Some(url) = new_relay_rx.recv() => {
                     let mut m = manager.lock().await;
@@ -348,13 +361,14 @@ impl SyncManager {
 
         let disconnect_tx = self.disconnect_tx.clone().expect("disconnect_tx set");
         let eose_tx = self.eose_tx.clone().expect("eose_tx set");
+        let status_tx = self.status_tx.clone().expect("status_tx set");
         let local_relay = self.local_relay.clone();
         let url_owned = url.to_string();
         let database = self.database.clone();
         let counters = self.counters.clone();
 
         tokio::spawn(async move {
-            run_relay_sync(conn, url_owned, local_relay, database, counters, disconnect_tx, eose_tx).await;
+            run_relay_sync(conn, url_owned, local_relay, database, counters, disconnect_tx, eose_tx, status_tx).await;
         });
     }
 
@@ -395,6 +409,15 @@ impl SyncManager {
         // Actually the cleanest solution: the main loop checks for Disconnected
         // relays on a timer.  Let's add a reconnect timer channel.
         let _ = url_owned; // handled by the periodic reconnect timer in run()
+    }
+
+    fn handle_status_update(&mut self, url: &str, status: SyncStatus) {
+        if let Some(state) = self.relay_states.get_mut(url) {
+            state.status = status;
+            if status == SyncStatus::Live {
+                state.historic_done = true;
+            }
+        }
     }
 
     async fn handle_eose(&mut self, url: &str, sub_id: SubscriptionId) {
@@ -438,6 +461,7 @@ async fn run_relay_sync(
     counters: RelayCounters,
     disconnect_tx: mpsc::Sender<DisconnectNote>,
     _eose_tx: mpsc::Sender<EoseNote>,
+    status_tx: mpsc::Sender<StatusNote>,
 ) {
     // ── Connect ────────────────────────────────────────────────────────────
     if let Err(e) = conn.connect(CONNECT_TIMEOUT_SECS).await {
@@ -445,6 +469,13 @@ async fn run_relay_sync(
         let _ = disconnect_tx.send(DisconnectNote { relay_url: url }).await;
         return;
     }
+
+    let _ = status_tx
+        .send(StatusNote {
+            relay_url: url.clone(),
+            status: SyncStatus::HistoricSync,
+        })
+        .await;
 
     // ── Spawn event loop ───────────────────────────────────────────────────
     let (event_tx, mut event_rx) = mpsc::channel::<RelayEvent>(256);
@@ -480,6 +511,13 @@ async fn run_relay_sync(
     run_req_eose_sync(&conn, &url, announce_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
         .await;
     run_req_eose_sync(&conn, &url, deletion_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
+        .await;
+
+    let _ = status_tx
+        .send(StatusNote {
+            relay_url: url.clone(),
+            status: SyncStatus::Live,
+        })
         .await;
 
     // ── Live subscriptions ─────────────────────────────────────────────────
