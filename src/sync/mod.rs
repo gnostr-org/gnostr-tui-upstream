@@ -302,7 +302,11 @@ impl SyncManager {
     /// Add a relay to the state map if it is not blacklisted and not already
     /// known.  Returns `true` if the relay was newly added.
     fn ensure_relay(&mut self, url: &str) -> bool {
-        let normalised = RelayConnection::normalize_url(url).to_lowercase();
+        let normalised = normalise_relay_url(url);
+        if let Some(reason) = should_skip_relay(&normalised) {
+            tracing::debug!(relay = %normalised, reason, "Skipping relay");
+            return false;
+        }
         if self.blacklist.contains(&normalised) {
             tracing::debug!(relay = %normalised, "Skipping blacklisted relay");
             return false;
@@ -681,6 +685,42 @@ async fn run_self_subscriber(
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Normalise a relay URL: lowercase and strip trailing slashes.
+fn normalise_relay_url(url: &str) -> String {
+    url.to_lowercase().trim_end_matches('/').to_string()
+}
+
+/// Returns `Some(reason)` if the relay URL should be skipped, `None` if it is acceptable.
+///
+/// Skipped cases:
+/// - Non-`wss://` URLs (no scheme, `ws://`, or anything else)
+/// - `.onion` hostnames (Tor hidden services — not reachable from a clearnet indexer)
+/// - `localhost` or `127.0.0.1` or `::1` (loopback addresses)
+fn should_skip_relay(url: &str) -> Option<&'static str> {
+    // Only wss:// is acceptable.
+    let host_part = match url.strip_prefix("wss://") {
+        Some(rest) => rest,
+        None => return Some("not a wss:// URL"),
+    };
+    // Take only the host[:port] portion, ignoring any path.
+    let host = host_part.split('/').next().unwrap_or(host_part);
+    // Strip port if present.
+    let host_no_port = if let Some(h) = host.strip_prefix('[') {
+        // IPv6 literal: [::1]:port or [::1]
+        h.split(']').next().unwrap_or(h)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+
+    if host_no_port.ends_with(".onion") {
+        return Some(".onion address");
+    }
+    if matches!(host_no_port, "localhost" | "127.0.0.1" | "::1") {
+        return Some("loopback address");
+    }
+    None
+}
+
 /// Extract relay WebSocket URLs from a 30617 / 10317 event's tags.
 ///
 /// Sources:
@@ -990,5 +1030,71 @@ mod tests {
     fn clone_to_relay_url_unsupported() {
         assert_eq!(clone_to_relay_url("git://example.com/repo.git"), None);
         assert_eq!(clone_to_relay_url("ssh://git@example.com/repo.git"), None);
+    }
+
+    // ── normalise_relay_url ───────────────────────────────────────────────────
+
+    #[test]
+    fn normalise_strips_trailing_slash() {
+        assert_eq!(
+            normalise_relay_url("wss://relay.example.com/"),
+            "wss://relay.example.com"
+        );
+    }
+
+    #[test]
+    fn normalise_strips_multiple_trailing_slashes() {
+        assert_eq!(
+            normalise_relay_url("wss://relay.example.com///"),
+            "wss://relay.example.com"
+        );
+    }
+
+    #[test]
+    fn normalise_lowercases() {
+        assert_eq!(
+            normalise_relay_url("wss://Relay.Example.COM/"),
+            "wss://relay.example.com"
+        );
+    }
+
+    #[test]
+    fn normalise_no_scheme_added() {
+        // No scheme should be left as-is (will be rejected by should_skip_relay).
+        assert_eq!(normalise_relay_url("relay.example.com"), "relay.example.com");
+    }
+
+    // ── should_skip_relay ─────────────────────────────────────────────────────
+
+    #[test]
+    fn skip_no_scheme() {
+        assert!(should_skip_relay("relay.example.com").is_some());
+    }
+
+    #[test]
+    fn skip_ws_scheme() {
+        assert!(should_skip_relay("ws://relay.example.com").is_some());
+        assert!(should_skip_relay("ws://relay.example.com:8080").is_some());
+    }
+
+    #[test]
+    fn skip_onion_address() {
+        assert!(should_skip_relay("wss://abcdefg.onion").is_some());
+    }
+
+    #[test]
+    fn skip_localhost() {
+        assert!(should_skip_relay("wss://localhost").is_some());
+        assert!(should_skip_relay("wss://localhost:8080").is_some());
+        assert!(should_skip_relay("wss://127.0.0.1").is_some());
+        assert!(should_skip_relay("wss://127.0.0.1:7777").is_some());
+        assert!(should_skip_relay("wss://[::1]").is_some());
+        assert!(should_skip_relay("wss://[::1]:7777").is_some());
+    }
+
+    #[test]
+    fn allow_normal_relay() {
+        assert!(should_skip_relay("wss://relay.example.com").is_none());
+        assert!(should_skip_relay("wss://relay.example.com:443").is_none());
     }
 }
