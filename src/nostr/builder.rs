@@ -162,14 +162,26 @@ impl WritePolicy for IndexWritePolicy {
                     );
                     PolicyResult::Accept
                 }
+                Kind::EventDeletion => {
+                    // NIP-09 deletion requests are accepted so they can be stored
+                    // and used to suppress re-acceptance of deleted announcements.
+                    // The sync agent applies the actual deletion logic when it
+                    // receives these from external relays.
+                    tracing::debug!(
+                        event_id = %event.id.to_hex(),
+                        author = %event.pubkey.to_hex(),
+                        "Accepted kind 5 deletion request"
+                    );
+                    PolicyResult::Accept
+                }
                 _ => {
                     tracing::debug!(
                         event_id = %event.id.to_hex(),
                         kind = event.kind.as_u16(),
-                        "Rejected event: only kinds 30617 and 10317 are accepted"
+                        "Rejected event: only kinds 30617, 10317, and 5 are accepted"
                     );
                     PolicyResult::Reject(format!(
-                        "this relay only accepts kind 30617 (repository announcements) and kind 10317 (user GRASP lists), got kind {}",
+                        "this relay only accepts kind 30617 (repository announcements), kind 10317 (user GRASP lists), and kind 5 (deletion requests), got kind {}",
                         event.kind.as_u16()
                     ))
                 }

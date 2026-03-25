@@ -49,7 +49,7 @@ const CONNECT_TIMEOUT_SECS: u64 = 10;
 /// Delay before retrying a failed relay connection.
 const RECONNECT_DELAY_SECS: u64 = 60;
 
-/// Kinds we index and sync.
+/// Kinds we index and sync (announcements + GRASP lists).
 const SYNC_KINDS: [u16; 2] = [30617, 10317];
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -454,12 +454,21 @@ async fn run_relay_sync(
     });
 
     // ── Historic sync (REQ+EOSE only — negentropy disabled for accurate counts) ──
-    let filter = Filter::new().kinds(
+
+    // Filter 1: repository announcements and GRASP lists.
+    let announce_filter = Filter::new().kinds(
         SYNC_KINDS
             .iter()
             .map(|k| Kind::from(*k))
             .collect::<Vec<_>>(),
     );
+
+    // Filter 2: NIP-09 deletion requests targeting kind 30617 announcements.
+    // Using #k tag so we only pull deletions relevant to announcements, not
+    // unrelated kind 5 events from the relay.
+    let deletion_filter = Filter::new()
+        .kind(Kind::EventDeletion)
+        .custom_tag(SingleLetterTag::lowercase(Alphabet::K), "30617");
 
     // Reset counters for this relay before historic sync so the count reflects
     // exactly what we see during this sync session.
@@ -468,16 +477,23 @@ async fn run_relay_sync(
         map.insert(url.clone(), (0, 0));
     }
 
-    run_req_eose_sync(&conn, &url, filter.clone(), &local_relay, &database, &counters, &mut event_rx)
+    run_req_eose_sync(&conn, &url, announce_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
+        .await;
+    run_req_eose_sync(&conn, &url, deletion_filter.clone(), &local_relay, &database, &counters, &mut event_rx)
         .await;
 
-    // ── Live subscription ──────────────────────────────────────────────────
-    match conn.subscribe_filter(filter, false).await {
-        Ok(sub_id) => {
-            tracing::info!(relay = %url, sub_id = %sub_id, "Live subscription active");
-        }
-        Err(e) => {
-            tracing::warn!(relay = %url, error = %e, "Failed to create live subscription");
+    // ── Live subscriptions ─────────────────────────────────────────────────
+    for (filter, label) in [
+        (announce_filter, "announcements/lists"),
+        (deletion_filter, "deletion requests"),
+    ] {
+        match conn.subscribe_filter(filter, false).await {
+            Ok(sub_id) => {
+                tracing::info!(relay = %url, sub_id = %sub_id, label, "Live subscription active");
+            }
+            Err(e) => {
+                tracing::warn!(relay = %url, error = %e, label, "Failed to create live subscription");
+            }
         }
     }
 
@@ -677,8 +693,8 @@ fn clone_to_relay_url(clone_url: &str) -> Option<String> {
 /// Validate, save, and count an event received from an external relay.
 ///
 /// Validation is applied directly from the event rather than via the write
-/// policy (which exists for WebSocket clients).  Only kinds 30617 and 10317
-/// are accepted; kind 30617 must also pass NIP-34 format checks.
+/// policy (which exists for WebSocket clients).  Only kinds 30617, 10317, and
+/// 5 (deletion) are accepted; kind 30617 must also pass NIP-34 format checks.
 ///
 /// The per-relay counter is incremented for every event that passes validation,
 /// regardless of whether it was already in the database — this gives an accurate
@@ -690,6 +706,28 @@ async fn save_event(
     counters: &RelayCounters,
     event: Event,
 ) {
+    // Handle kind 5 deletion requests before the is_announcement classification.
+    if event.kind == Kind::EventDeletion {
+        // NIP-09: process deletion requests targeting kind 30617 announcements.
+        apply_deletion_request(database, relay_url, &event).await;
+        // Store the deletion event so it can suppress re-acceptance of the
+        // deleted announcement if it arrives again later.
+        match database.save_event(&event).await {
+            Ok(_) => {
+                local_relay.notify_event(event);
+            }
+            Err(e) => {
+                tracing::debug!(
+                    relay = %relay_url,
+                    event_id = %event.id,
+                    error = %e,
+                    "Failed to save deletion event"
+                );
+            }
+        }
+        return;
+    }
+
     let is_announcement = match event.kind {
         Kind::GitRepoAnnouncement => {
             if let Err(reason) = validate_announcement_format(&event) {
@@ -740,6 +778,123 @@ async fn save_event(
                 error = %e,
                 "Failed to save synced event"
             );
+        }
+    }
+}
+
+/// Process a NIP-09 kind 5 deletion request.
+///
+/// Finds any kind 30617 announcements in the local database that are targeted
+/// by this deletion event (via `e` or `a` tags) and removes them, provided:
+/// - The deletion event's pubkey matches the announcement's pubkey (author-only).
+/// - For `a`-tag references, the announcement's `created_at` is ≤ the deletion
+///   event's `created_at` (per NIP-09 semantics).
+async fn apply_deletion_request(database: &SharedDatabase, relay_url: &str, deletion: &Event) {
+    let author = &deletion.pubkey;
+    let deletion_created_at = deletion.created_at.as_secs();
+
+    for tag in deletion.tags.iter() {
+        let parts = tag.as_slice();
+        if parts.len() < 2 {
+            continue;
+        }
+        match parts[0].as_str() {
+            "e" => {
+                // Specific event ID reference.
+                let target_id_hex = &parts[1];
+                let Ok(target_id) = EventId::from_hex(target_id_hex) else {
+                    continue;
+                };
+                let filter = Filter::new()
+                    .kind(Kind::GitRepoAnnouncement)
+                    .id(target_id)
+                    .author(*author);
+                match database.query(filter).await {
+                    Ok(events) => {
+                        for ev in events.iter() {
+                            tracing::info!(
+                                relay = %relay_url,
+                                event_id = %ev.id,
+                                author = %author.to_hex(),
+                                "Deletion request: removing kind 30617 announcement by event ID"
+                            );
+                            if let Err(e) = database.delete(Filter::new().id(ev.id)).await {
+                                tracing::warn!(
+                                    relay = %relay_url,
+                                    event_id = %ev.id,
+                                    error = %e,
+                                    "Failed to delete announcement"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(relay = %relay_url, error = %e, "DB query failed during deletion");
+                    }
+                }
+            }
+            "a" => {
+                // Addressable coordinate: `<kind>:<pubkey>:<d-identifier>`.
+                let coord = &parts[1];
+                let coord_parts: Vec<&str> = coord.splitn(3, ':').collect();
+                if coord_parts.len() != 3 || coord_parts[0] != "30617" {
+                    continue;
+                }
+                let coord_pubkey_hex = coord_parts[1];
+                let identifier = coord_parts[2];
+
+                // Coordinate pubkey must match the deletion author.
+                if coord_pubkey_hex != author.to_hex() {
+                    tracing::debug!(
+                        relay = %relay_url,
+                        coord_pubkey = %coord_pubkey_hex,
+                        deletion_author = %author.to_hex(),
+                        "Ignoring deletion: coordinate pubkey does not match deletion author"
+                    );
+                    continue;
+                }
+
+                let filter = Filter::new()
+                    .kind(Kind::GitRepoAnnouncement)
+                    .author(*author)
+                    .identifier(identifier);
+                match database.query(filter).await {
+                    Ok(events) => {
+                        for ev in events.iter() {
+                            // Per NIP-09: only delete versions created at or before
+                            // the deletion event's timestamp.
+                            if ev.created_at.as_secs() <= deletion_created_at {
+                                tracing::info!(
+                                    relay = %relay_url,
+                                    event_id = %ev.id,
+                                    identifier = %identifier,
+                                    author = %author.to_hex(),
+                                    "Deletion request: removing kind 30617 announcement by coordinate"
+                                );
+                                if let Err(e) = database.delete(Filter::new().id(ev.id)).await {
+                                    tracing::warn!(
+                                        relay = %relay_url,
+                                        event_id = %ev.id,
+                                        error = %e,
+                                        "Failed to delete announcement"
+                                    );
+                                }
+                            } else {
+                                tracing::debug!(
+                                    relay = %relay_url,
+                                    event_id = %ev.id,
+                                    identifier = %identifier,
+                                    "Ignoring deletion: announcement is newer than deletion request"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(relay = %relay_url, error = %e, "DB query failed during deletion");
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
