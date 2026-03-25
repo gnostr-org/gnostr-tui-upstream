@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
 
     // Spawn sync agent unless disabled
-    if !config.sync_disabled {
+    let sync_manager_for_http = if !config.sync_disabled {
         let manager = Arc::new(Mutex::new(SyncManager::new(
             relay_with_db.database.clone(),
             relay_with_db.relay.clone(),
@@ -58,15 +58,18 @@ async fn main() -> Result<()> {
         });
 
         // Reconnect timer
+        let manager_clone2 = manager.clone();
         let shutdown_rx2 = shutdown_tx.subscribe();
         tokio::spawn(async move {
-            run_reconnect_timer(manager, shutdown_rx2).await;
+            run_reconnect_timer(manager_clone2, shutdown_rx2).await;
         });
 
         info!("Sync agent started");
+        Some(manager)
     } else {
         info!("Sync agent disabled (SYNC_DISABLED=true)");
-    }
+        None
+    };
 
     // Run HTTP/WebSocket server until shutdown
     #[cfg(unix)]
@@ -75,7 +78,7 @@ async fn main() -> Result<()> {
         let mut sigterm = signal(SignalKind::terminate())?;
 
         tokio::select! {
-            result = http::run_server(config, relay_with_db.relay) => {
+            result = http::run_server(config, relay_with_db.relay, sync_manager_for_http) => {
                 result?;
             }
             _ = signal::ctrl_c() => {
@@ -90,7 +93,7 @@ async fn main() -> Result<()> {
     #[cfg(not(unix))]
     {
         tokio::select! {
-            result = http::run_server(config, relay_with_db.relay) => {
+            result = http::run_server(config, relay_with_db.relay, sync_manager_for_http) => {
                 result?;
             }
             _ = signal::ctrl_c() => {

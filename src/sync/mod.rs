@@ -24,13 +24,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nostr_sdk::prelude::*;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 
 use crate::config::Config;
 use crate::nostr::builder::{validate_announcement_format, SharedDatabase};
 use nostr_relay_builder::prelude::LocalRelay;
 
 use relay_connection::{RelayConnection, RelayEvent};
+
+/// Shared counter map: relay URL → (announcements, grasp_lists).
+/// Written by per-relay sync tasks, read by the HTTP handler.
+pub type RelayCounters = Arc<RwLock<HashMap<String, (u32, u32)>>>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -66,7 +70,7 @@ struct EoseNote {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum SyncStatus {
+pub enum SyncStatus {
     #[default]
     Disconnected,
     Connecting,
@@ -83,6 +87,15 @@ struct RelayState {
     page_event_count: usize,
     /// Whether historic sync has completed at least once.
     historic_done: bool,
+}
+
+/// A point-in-time snapshot of a single relay's sync state, for display purposes.
+#[derive(Debug, Clone)]
+pub struct RelayStats {
+    pub url: String,
+    pub status: SyncStatus,
+    pub announcements: u32,
+    pub grasp_lists: u32,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -102,6 +115,8 @@ pub struct SyncManager {
     pending_subs: HashMap<String, HashSet<SubscriptionId>>,
     disconnect_tx: Option<mpsc::Sender<DisconnectNote>>,
     eose_tx: Option<mpsc::Sender<EoseNote>>,
+    /// Shared counter map written by per-relay tasks, readable without locking SyncManager.
+    counters: RelayCounters,
 }
 
 impl SyncManager {
@@ -119,6 +134,7 @@ impl SyncManager {
             pending_subs: HashMap::new(),
             disconnect_tx: None,
             eose_tx: None,
+            counters: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -235,6 +251,38 @@ impl SyncManager {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Stats
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// Return the shared counter map so the HTTP server can read it without
+    /// locking the SyncManager.
+    pub fn counters(&self) -> RelayCounters {
+        self.counters.clone()
+    }
+
+    /// Return a snapshot of all relay states for display on the landing page.
+    /// Merges connection status from `relay_states` with live counters.
+    pub async fn relay_stats(&self) -> Vec<RelayStats> {
+        let counts = self.counters.read().await;
+        let mut stats: Vec<RelayStats> = self
+            .relay_states
+            .iter()
+            .map(|(url, state)| {
+                let (announcements, grasp_lists) =
+                    counts.get(url).copied().unwrap_or((0, 0));
+                RelayStats {
+                    url: url.clone(),
+                    status: state.status,
+                    announcements,
+                    grasp_lists,
+                }
+            })
+            .collect();
+        stats.sort_by(|a, b| a.url.cmp(&b.url));
+        stats
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Relay set management
     // ─────────────────────────────────────────────────────────────────────────
 
@@ -303,9 +351,10 @@ impl SyncManager {
         let local_relay = self.local_relay.clone();
         let url_owned = url.to_string();
         let database = self.database.clone();
+        let counters = self.counters.clone();
 
         tokio::spawn(async move {
-            run_relay_sync(conn, url_owned, local_relay, database, disconnect_tx, eose_tx).await;
+            run_relay_sync(conn, url_owned, local_relay, database, counters, disconnect_tx, eose_tx).await;
         });
     }
 
@@ -386,6 +435,7 @@ async fn run_relay_sync(
     url: String,
     local_relay: LocalRelay,
     database: SharedDatabase,
+    counters: RelayCounters,
     disconnect_tx: mpsc::Sender<DisconnectNote>,
     _eose_tx: mpsc::Sender<EoseNote>,
 ) {
@@ -403,7 +453,7 @@ async fn run_relay_sync(
         conn_for_loop.run_event_loop(event_tx).await;
     });
 
-    // ── Historic sync ──────────────────────────────────────────────────────
+    // ── Historic sync (REQ+EOSE only — negentropy disabled for accurate counts) ──
     let filter = Filter::new().kinds(
         SYNC_KINDS
             .iter()
@@ -411,18 +461,15 @@ async fn run_relay_sync(
             .collect::<Vec<_>>(),
     );
 
-    let historic_done = if conn.supports_negentropy() {
-        run_negentropy_sync(&conn, &url, filter.clone(), &local_relay, &database, &mut event_rx)
-            .await
-    } else {
-        false
-    };
-
-    if !historic_done {
-        // Fall back to REQ+EOSE with pagination
-        run_req_eose_sync(&conn, &url, filter.clone(), &local_relay, &database, &mut event_rx)
-            .await;
+    // Reset counters for this relay before historic sync so the count reflects
+    // exactly what we see during this sync session.
+    {
+        let mut map = counters.write().await;
+        map.insert(url.clone(), (0, 0));
     }
+
+    run_req_eose_sync(&conn, &url, filter.clone(), &local_relay, &database, &counters, &mut event_rx)
+        .await;
 
     // ── Live subscription ──────────────────────────────────────────────────
     match conn.subscribe_filter(filter, false).await {
@@ -438,7 +485,7 @@ async fn run_relay_sync(
     while let Some(event) = event_rx.recv().await {
         match event {
             RelayEvent::Event(ev, _sub_id) => {
-                save_event(&local_relay, &database, &url, *ev).await;
+                save_event(&local_relay, &database, &url, &counters, *ev).await;
             }
             RelayEvent::Disconnected | RelayEvent::Shutdown => break,
             _ => {}
@@ -454,65 +501,6 @@ async fn run_relay_sync(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Negentropy historic sync
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Attempt NIP-77 negentropy sync.  Returns `true` if it succeeded (even if
-/// there were zero missing events), `false` if negentropy is unsupported.
-async fn run_negentropy_sync(
-    conn: &RelayConnection,
-    url: &str,
-    filter: Filter,
-    local_relay: &LocalRelay,
-    database: &SharedDatabase,
-    event_rx: &mut mpsc::Receiver<RelayEvent>,
-) -> bool {
-    let result = match conn.negentropy_sync_diff(filter).await {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-
-    if result.remote_only.is_empty() {
-        tracing::info!(relay = %url, "Negentropy: already in sync");
-        return true;
-    }
-
-    tracing::info!(
-        relay = %url,
-        missing = result.remote_only.len(),
-        "Negentropy: fetching missing events"
-    );
-
-    // Fetch missing events in chunks of 300
-    for chunk in result.remote_only.chunks(300) {
-        let id_filter = Filter::new().ids(chunk.iter().copied());
-        let sub_id = match conn.subscribe_filter(id_filter, true).await {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::warn!(relay = %url, error = %e, "Failed to subscribe for missing IDs");
-                continue;
-            }
-        };
-
-        // Drain until EOSE for this sub
-        loop {
-            match event_rx.recv().await {
-                Some(RelayEvent::Event(ev, _)) => {
-                    save_event(local_relay, database, url, *ev).await;
-                }
-                Some(RelayEvent::EndOfStoredEvents(s)) if s == sub_id => break,
-                Some(RelayEvent::Disconnected) | Some(RelayEvent::Shutdown) | None => {
-                    return true; // disconnected mid-sync — caller will reconnect
-                }
-                _ => {}
-            }
-        }
-    }
-
-    true
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // REQ+EOSE historic sync with pagination
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -524,6 +512,7 @@ async fn run_req_eose_sync(
     base_filter: Filter,
     local_relay: &LocalRelay,
     database: &SharedDatabase,
+    counters: &RelayCounters,
     event_rx: &mut mpsc::Receiver<RelayEvent>,
 ) {
     let mut until: Option<Timestamp> = None;
@@ -556,7 +545,7 @@ async fn run_req_eose_sync(
                         None => ts,
                     });
                     page_count += 1;
-                    save_event(local_relay, database, url, *ev).await;
+                    save_event(local_relay, database, url, counters, *ev).await;
                 }
                 Some(RelayEvent::EndOfStoredEvents(s)) if s == sub_id => break,
                 Some(RelayEvent::Disconnected) | Some(RelayEvent::Shutdown) | None => {
@@ -685,20 +674,23 @@ fn clone_to_relay_url(clone_url: &str) -> Option<String> {
     Some(format!("{}{}", scheme, host_port))
 }
 
-/// Save an event to the local database and broadcast it to WebSocket subscribers.
-///
-/// Validate and save a synced event to the local database, then broadcast it.
+/// Validate, save, and count an event received from an external relay.
 ///
 /// Validation is applied directly from the event rather than via the write
 /// policy (which exists for WebSocket clients).  Only kinds 30617 and 10317
 /// are accepted; kind 30617 must also pass NIP-34 format checks.
+///
+/// The per-relay counter is incremented for every event that passes validation,
+/// regardless of whether it was already in the database — this gives an accurate
+/// count of what the relay is serving.
 async fn save_event(
     local_relay: &LocalRelay,
     database: &SharedDatabase,
     relay_url: &str,
+    counters: &RelayCounters,
     event: Event,
 ) {
-    match event.kind {
+    let is_announcement = match event.kind {
         Kind::GitRepoAnnouncement => {
             if let Err(reason) = validate_announcement_format(&event) {
                 tracing::debug!(
@@ -709,10 +701,9 @@ async fn save_event(
                 );
                 return;
             }
+            true
         }
-        k if k == Kind::from(10317u16) => {
-            // Kind 10317 has no structural requirements beyond being the right kind.
-        }
+        k if k == Kind::from(10317u16) => false,
         _ => {
             // Unexpected kind — the filter should prevent this, but be defensive.
             tracing::debug!(
@@ -722,6 +713,17 @@ async fn save_event(
                 "Dropping unexpected event kind from sync"
             );
             return;
+        }
+    };
+
+    // Increment the counter for this relay regardless of DB dedup status.
+    {
+        let mut map = counters.write().await;
+        let entry = map.entry(relay_url.to_string()).or_insert((0, 0));
+        if is_announcement {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
         }
     }
 

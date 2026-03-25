@@ -23,6 +23,7 @@ use nostr_sdk::hashes::{Hash, HashEngine};
 use tokio::net::TcpListener;
 
 use crate::config::Config;
+use crate::sync::{RelayStats, SyncManager, SyncStatus};
 
 /// CORS headers
 const CORS_ALLOW_ORIGIN: &str = "*";
@@ -63,8 +64,36 @@ fn nip11_response(config: &Config) -> serde_json::Value {
     doc
 }
 
+/// Render the sync status badge for a relay.
+fn status_badge(status: SyncStatus) -> &'static str {
+    match status {
+        SyncStatus::Disconnected => r#"<span style="color:#f85149">disconnected</span>"#,
+        SyncStatus::Connecting  => r#"<span style="color:#e3b341">connecting</span>"#,
+        SyncStatus::HistoricSync => r#"<span style="color:#58a6ff">syncing</span>"#,
+        SyncStatus::Live        => r#"<span style="color:#3fb950">live</span>"#,
+    }
+}
+
 /// Build the HTML landing page
-fn landing_page_html(config: &Config) -> String {
+fn landing_page_html(config: &Config, relay_stats: &[RelayStats]) -> String {
+    let relay_rows = if relay_stats.is_empty() {
+        String::from(r#"<tr><td colspan="4" style="color:#6e7681;font-style:italic">sync disabled or no relays discovered yet</td></tr>"#)
+    } else {
+        relay_stats
+            .iter()
+            .map(|r| {
+                format!(
+                    "<tr><td><code style=\"font-size:0.8rem\">{url}</code></td><td>{status}</td><td>{ann}</td><td>{grasp}</td></tr>",
+                    url    = r.url,
+                    status = status_badge(r.status),
+                    ann    = r.announcements,
+                    grasp  = r.grasp_lists,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -81,15 +110,16 @@ fn landing_page_html(config: &Config) -> String {
       margin: 0;
       display: flex;
       justify-content: center;
-      align-items: center;
+      align-items: flex-start;
       min-height: 100vh;
       padding: 2rem;
     }}
     main {{
-      max-width: 640px;
+      max-width: 900px;
       width: 100%;
     }}
     h1 {{ font-size: 1.75rem; margin: 0 0 0.5rem; }}
+    h2 {{ font-size: 1.1rem; margin: 1.5rem 0 0.5rem; color: #8b949e; font-weight: 500; }}
     p  {{ color: #8b949e; margin: 0 0 1.5rem; line-height: 1.6; }}
     table {{
       width: 100%;
@@ -131,9 +161,24 @@ fn landing_page_html(config: &Config) -> String {
       </td></tr>
     </table>
 
+    <h2>Relay sync status</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Relay</th>
+          <th>Status</th>
+          <th>Announcements (30617)</th>
+          <th>GRASP lists (10317)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {relay_rows}
+      </tbody>
+    </table>
+
     <p class="hint">
       <a href="https://gitworkshop.dev/danconwaydev.com/ngit-indexer" style="color:#58a6ff">ngit-indexer</a>
-      v{version}
+      v{version} &mdash; counts reflect events seen during the current sync session
     </p>
   </main>
 </body>
@@ -141,6 +186,7 @@ fn landing_page_html(config: &Config) -> String {
 "#,
         name = config.effective_relay_name(),
         version = env!("CARGO_PKG_VERSION"),
+        relay_rows = relay_rows,
     )
 }
 
@@ -149,6 +195,7 @@ struct HttpService {
     relay: LocalRelay,
     config: Arc<Config>,
     remote: SocketAddr,
+    sync_manager: Option<Arc<tokio::sync::Mutex<SyncManager>>>,
 }
 
 impl Service<Request<Incoming>> for HttpService {
@@ -160,6 +207,7 @@ impl Service<Request<Incoming>> for HttpService {
         let relay = self.relay.clone();
         let config = self.config.clone();
         let remote = self.remote;
+        let sync_manager = self.sync_manager.clone();
 
         Box::pin(async move {
             // Handle CORS preflight
@@ -203,8 +251,14 @@ impl Service<Request<Incoming>> for HttpService {
                 return Ok(resp);
             }
 
-            // Default landing page (HTML)
-            let body = landing_page_html(&config);
+            // Default landing page (HTML) — fetch relay stats if sync is running
+            let relay_stats = if let Some(manager) = sync_manager {
+                let m = manager.lock().await;
+                m.relay_stats().await
+            } else {
+                vec![]
+            };
+            let body = landing_page_html(&config, &relay_stats);
             let resp = add_cors_headers(
                 Response::builder()
                     .status(200)
@@ -265,7 +319,11 @@ async fn handle_websocket(
 }
 
 /// Run the HTTP server until a shutdown signal is received
-pub async fn run_server(config: Config, relay: LocalRelay) -> anyhow::Result<()> {
+pub async fn run_server(
+    config: Config,
+    relay: LocalRelay,
+    sync_manager: Option<Arc<tokio::sync::Mutex<SyncManager>>>,
+) -> anyhow::Result<()> {
     let addr: SocketAddr = config.bind_address.parse()?;
     let listener = TcpListener::bind(addr).await?;
     let config = Arc::new(config);
@@ -276,12 +334,14 @@ pub async fn run_server(config: Config, relay: LocalRelay) -> anyhow::Result<()>
         let (stream, remote) = listener.accept().await?;
         let relay = relay.clone();
         let config = config.clone();
+        let sync_manager = sync_manager.clone();
 
         tokio::spawn(async move {
             let service = HttpService {
                 relay,
                 config,
                 remote,
+                sync_manager,
             };
             if let Err(e) = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
