@@ -148,6 +148,9 @@ pub enum InternalEvent {
 	RewordCommit(CommitId),
 	///
 	CommitSearch(LogFilterSearchOptions),
+	/// Open NIP-34 event creation menu with marked commits.
+	#[cfg(feature = "nostr")]
+	OpenNip34EventMenu(Vec<CommitId>),
 	/// Submit the listed commits as NIP-34 patches to nostr relays.
 	#[cfg(feature = "nostr")]
 	NostrSubmitPatches(Vec<CommitId>),
