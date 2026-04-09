@@ -9,7 +9,7 @@ use crate::{
 		ExternalEditorComponent, FetchComponent, FileRevlogComponent,
 		FuzzyFindPopup, FuzzyFinderTarget, HelpComponent,
 		InspectCommitComponent, LogSearchPopupComponent,
-		MsgComponent, OptionsPopupComponent, PullComponent,
+		MsgComponent, Nip34EventMenuComponent, OptionsPopupComponent, PullComponent,
 		PushComponent, PushTagsComponent, RenameBranchComponent,
 		ResetPopupComponent, RevisionFilesPopup, StashMsgComponent,
 		SubmodulesListComponent, TagCommitComponent,
@@ -118,6 +118,9 @@ pub struct App {
 	#[cfg(feature = "nostr")]
 	#[allow(dead_code)]
 	nostr_client: AsyncNostr,
+
+	#[cfg(feature = "nostr")]
+	nip34_event_menu: Nip34EventMenuComponent,
 
 	/// Deferred nostr connection parameters — consumed by `start_nostr()` on
 	/// the first event-loop iteration after the TUI renders its first frame.
@@ -358,6 +361,12 @@ impl App {
 			),
 			nostr_tab: NostrTab::new(theme.clone(), key_config.clone()),
 			tab: 0,
+			#[cfg(feature = "nostr")]
+			nip34_event_menu: Nip34EventMenuComponent::new(
+				&queue,
+				theme.clone(),
+				key_config.clone(),
+			),
 			queue,
 			theme,
 			options,
@@ -779,7 +788,8 @@ impl App {
 			fetch_popup,
 			options_popup,
 			reset,
-			msg
+			msg,
+			nip34_event_menu
 		]
 	);
 
@@ -1127,6 +1137,11 @@ impl App {
 			}
 			InternalEvent::CommitSearch(options) => {
 				self.revlog.search(options);
+			}
+			#[cfg(feature = "nostr")]
+			InternalEvent::OpenNip34EventMenu(commit_ids) => {
+				self.nip34_event_menu.show(commit_ids);
+				flags.insert(NeedsUpdate::ALL);
 			}
 			#[cfg(feature = "nostr")]
 			InternalEvent::NostrSubmitPatches(commit_ids) => {
