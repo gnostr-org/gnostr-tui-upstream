@@ -579,7 +579,7 @@ impl Component for Revlog {
 						let ids: Vec<_> =
 							self.list.marked().iter().map(|(_, id)| *id).collect();
 						self.queue
-							.push(InternalEvent::NostrSubmitPatches(ids));
+							.push(InternalEvent::OpenNip34EventMenu(ids));
 					}
 					return Ok(EventState::Consumed);
 				}
