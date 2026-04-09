@@ -1703,10 +1703,10 @@ pub mod commands {
 	) -> CommandText {
 		CommandText::new(
 			format!(
-				"Nostr Patch [{}]",
+				"NIP-34 [{}]",
 				key_config.get_hint(key_config.keys.nostr_submit_patch),
 			),
-			"submit marked commits as NIP-34 patches to nostr",
+			"open NIP-34 event creation menu (p=patch, r=PR, i=issue, etc)",
 			CMD_GROUP_LOG,
 		)
 	}
